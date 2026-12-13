@@ -55,6 +55,7 @@ fn ensure_cells(state: &mut State) {
 
 #[no_mangle]
 pub extern "C" fn select_scene(id: u32) {
+    common::init_pow_luts();
     unsafe {
         let state = &mut *std::ptr::addr_of_mut!(STATE);
         ensure_cells(state);

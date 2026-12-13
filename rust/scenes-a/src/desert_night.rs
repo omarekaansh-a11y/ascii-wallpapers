@@ -1,4 +1,7 @@
-use crate::common::{clamp01, hash, mix, noise, smooth, PaletteLut, BAYER, COVER, H, INV_S, N, SCALE, W};
+use crate::common::{
+    clamp01, fast_pow075, fast_pow092, fast_sin, hash, mix, noise, noise2, smooth, PaletteLut,
+    BAYER, COVER, H, INV_S, N, SCALE, W,
+};
 
 const PALETTE: [[u8; 3]; 43] = [
     [0x0a, 0x10, 0x24], [0x10, 0x18, 0x30], [0x16, 0x21, 0x3f], [0x1e, 0x2b, 0x50],
@@ -151,26 +154,70 @@ fn meteor(n: i32) -> (f32, f32, f32, f32, f32, f32) {
     (start, x0, y0, a.cos(), a.sin(), 52.0 + hash(n, 76) * 30.0)
 }
 
+struct AirCell {
+    k: usize,
+    x_n: f32,
+    y_n: f32,
+    air: f32,
+    base_r: f32,
+    base_g: f32,
+    base_b: f32,
+    floor: f32,
+    edge: f32,
+    dith: f32,
+}
+
+struct CrestCell {
+    k: usize,
+    c: f32,
+    rate: f32,
+    phase: f32,
+    base_r: f32,
+    base_g: f32,
+    base_b: f32,
+    floor: f32,
+    edge: f32,
+    dith: f32,
+}
+
+struct StarCell {
+    k: usize,
+    b: f32,
+    tint: [f32; 3],
+    rate: f32,
+    ph: f32,
+    air: f32,
+    x_n: f32,
+    y_n: f32,
+    base_r: f32,
+    base_g: f32,
+    base_b: f32,
+    edge: f32,
+    dith: f32,
+}
+
+struct LampCell {
+    k: usize,
+    rate: f32,
+    ph: f32,
+    edge: f32,
+    dith: f32,
+}
+
 pub struct DesertNight {
     lut: PaletteLut,
     mat: Vec<u8>,
-    s_r: Vec<f32>,
-    s_g: Vec<f32>,
-    s_b: Vec<f32>,
-    crest: Vec<f32>,
-    bark: Vec<f32>,
     k_r: Vec<f32>,
     k_g: Vec<f32>,
     k_b: Vec<f32>,
-    air: Vec<f32>,
-    dith: Vec<f32>,
     floor0: Vec<f32>,
-    stars: Vec<Star>,
-    lamps: Vec<Lamp>,
-    fr: Vec<f32>,
-    fg: Vec<f32>,
-    fb: Vec<f32>,
-    floor: Vec<f32>,
+    dith: Vec<f32>,
+    edge_r: [f32; H],
+    static_cells: Vec<u8>,
+    air_cells: Vec<AirCell>,
+    crest_cells: Vec<CrestCell>,
+    star_cells: Vec<StarCell>,
+    lamp_cells: Vec<LampCell>,
 }
 
 impl DesertNight {
@@ -476,92 +523,205 @@ impl DesertNight {
             }
         }
 
+        let lut = PaletteLut::new(&PALETTE);
+        let mut edge_r = [1.0f32; H];
+        for r in 0..H {
+            edge_r[r] = smooth(101.0, 88.0, (r as f32 + 0.5) * INV_S);
+        }
+
+        let mut static_cells = vec![255u8; N * 4];
+        let mut crest_cells = Vec::new();
+        for k in 0..N {
+            let r = k / W;
+            let edge = edge_r[r];
+            let m = mat[k];
+            let (cr, cg, cbl, fl) = if m == SAND {
+                let c = crest[k];
+                if c > 0.0 {
+                    let h = hash(k as i32, 5);
+                    crest_cells.push(CrestCell {
+                        k,
+                        c,
+                        rate: 0.8 + 2.2 * h,
+                        phase: h * 40.0,
+                        base_r: s_r[k],
+                        base_g: s_g[k],
+                        base_b: s_b[k],
+                        floor: floor0[k],
+                        edge,
+                        dith: dith[k],
+                    });
+                }
+                (s_r[k], s_g[k], s_b[k], floor0[k])
+            } else if m == TREE {
+                let e = bark[k];
+                (e * 0.42, e * 0.3, e * 0.2, if e > 0.0 { 0.1 } else { 0.0 })
+            } else {
+                (k_r[k], k_g[k], k_b[k], floor0[k])
+            };
+            let is_sky = m == SKY;
+            Self::write_desert_cell(&lut, &mut static_cells, k, cr, cg, cbl, fl, edge, dith[k], is_sky);
+        }
+
+        let air0 = (HZ * 0.3 * SCALE).floor() as usize;
+        let air1 = ((HZ * SCALE) as usize + 3).min(H);
+        let mut air_cells = Vec::new();
+        for r in air0..air1 {
+            let y = (r as f32 + 0.5) * INV_S;
+            let y_n = y * 0.08;
+            let edge = edge_r[r];
+            for x in 0..W {
+                let k = r * W + x;
+                if mat[k] == SKY && air[k] > 0.0 {
+                    air_cells.push(AirCell {
+                        k,
+                        x_n: (x as f32 + 0.5) * INV_S,
+                        y_n,
+                        air: air[k],
+                        base_r: k_r[k],
+                        base_g: k_g[k],
+                        base_b: k_b[k],
+                        floor: floor0[k],
+                        edge,
+                        dith: dith[k],
+                    });
+                }
+            }
+        }
+
+        let mut star_cells = Vec::with_capacity(stars.len());
+        for s in stars {
+            let r = s.k / W;
+            let x = s.k % W;
+            let y = (r as f32 + 0.5) * INV_S;
+            let has_air = r >= air0 && r < air1 && air[s.k] > 0.0;
+            star_cells.push(StarCell {
+                k: s.k,
+                b: s.b,
+                tint: s.tint,
+                rate: s.rate,
+                ph: s.ph,
+                air: if has_air { air[s.k] } else { 0.0 },
+                x_n: (x as f32 + 0.5) * INV_S,
+                y_n: y * 0.08,
+                base_r: k_r[s.k],
+                base_g: k_g[s.k],
+                base_b: k_b[s.k],
+                edge: edge_r[r],
+                dith: dith[s.k],
+            });
+        }
+
+        let mut lamp_cells = Vec::with_capacity(lamps.len());
+        for l in lamps {
+            let r = l.k / W;
+            lamp_cells.push(LampCell {
+                k: l.k,
+                rate: l.rate,
+                ph: l.ph,
+                edge: edge_r[r],
+                dith: dith[l.k],
+            });
+        }
+
         Self {
-            lut: PaletteLut::new(&PALETTE),
+            lut,
             mat,
-            s_r,
-            s_g,
-            s_b,
-            crest,
-            bark,
             k_r,
             k_g,
             k_b,
-            air,
-            dith,
             floor0,
-            stars,
-            lamps,
-            fr: vec![0.0; N],
-            fg: vec![0.0; N],
-            fb: vec![0.0; N],
-            floor: vec![0.0; N],
+            dith,
+            edge_r,
+            static_cells,
+            air_cells,
+            crest_cells,
+            star_cells,
+            lamp_cells,
+        }
+    }
+
+    #[inline(always)]
+    fn write_desert_cell(
+        lut: &PaletteLut,
+        cells: &mut [u8],
+        k: usize,
+        cr: f32,
+        cg: f32,
+        cbl: f32,
+        fl: f32,
+        edge: f32,
+        dith: f32,
+        is_sky: bool,
+    ) {
+        let peak = cr.max(cg).max(cbl).max(1e-4);
+        let p = if is_sky { fast_pow092(peak) } else { fast_pow075(peak) };
+        let level = clamp01(fl + (1.0 - fl) * p) * edge;
+        let step = ((level * 3.0 + dith).round() as i32).clamp(0, 3) as usize;
+        let off = k * 4;
+        unsafe {
+            if step == 0 {
+                *cells.get_unchecked_mut(off) = 255;
+                *cells.get_unchecked_mut(off + 1) = 0;
+                *cells.get_unchecked_mut(off + 2) = 0;
+                *cells.get_unchecked_mut(off + 3) = 0;
+            } else {
+                let want = ((level + 0.06) / *COVER.get_unchecked(step)).min(1.0);
+                let s = (0.3 + 0.7 * want) / peak;
+                let [pr, pg, pb] = lut.nearest_rgb(cr * s, cg * s, cbl * s);
+                *cells.get_unchecked_mut(off) = (step - 1) as u8;
+                *cells.get_unchecked_mut(off + 1) = pr;
+                *cells.get_unchecked_mut(off + 2) = pg;
+                *cells.get_unchecked_mut(off + 3) = pb;
+            }
         }
     }
 
     pub fn render(&mut self, t: f32, cells: &mut [u8]) {
-        self.fr.copy_from_slice(&self.k_r);
-        self.fg.copy_from_slice(&self.k_g);
-        self.fb.copy_from_slice(&self.k_b);
-        self.floor.copy_from_slice(&self.floor0);
+        cells.copy_from_slice(&self.static_cells);
 
-        let air0 = (HZ * 0.3 * SCALE).floor() as usize;
-        for r in air0..((HZ * SCALE) as usize + 3) {
-            let y = (r as f32 + 0.5) * INV_S;
-            for x in 0..W {
-                let k = r * W + x;
-                if self.mat[k] != SKY {
-                    continue;
-                }
-                let a = self.air[k] * (0.86 + 0.28 * noise(((x as f32 + 0.5) * INV_S - t * 0.3) * 0.03, y * 0.08));
-                self.fr[k] += a * 0.3;
-                self.fg[k] += a * 0.5;
-                self.fb[k] += a * 1.2;
-            }
+        let t03 = t * 0.3;
+        for ac in &self.air_cells {
+            let a = ac.air * (0.86 + 0.28 * noise2((ac.x_n - t03) * 0.03, ac.y_n));
+            let cr = ac.base_r + a * 0.3;
+            let cg = ac.base_g + a * 0.5;
+            let cbl = ac.base_b + a * 1.2;
+            Self::write_desert_cell(&self.lut, cells, ac.k, cr, cg, cbl, ac.floor, ac.edge, ac.dith, true);
         }
 
-        for k in 0..N {
-            let m = self.mat[k];
-            if m == SAND {
-                self.fr[k] = self.s_r[k];
-                self.fg[k] = self.s_g[k];
-                self.fb[k] = self.s_b[k];
-                let c = self.crest[k];
-                if c > 0.0 {
-                    let h = hash(k as i32, 5);
-                    let g = c * (t * (0.8 + 2.2 * h) + h * 40.0).sin().max(0.0).powi(8) * 0.5;
-                    self.fr[k] += g;
-                    self.fg[k] += g * 0.85;
-                    self.fb[k] += g * 0.7;
-                }
-            } else if m == TREE {
-                let e = self.bark[k];
-                self.fr[k] = e * 0.42;
-                self.fg[k] = e * 0.3;
-                self.fb[k] = e * 0.2;
-                self.floor[k] = if e > 0.0 { 0.1 } else { 0.0 };
-            }
+        for cc in &self.crest_cells {
+            let s = fast_sin(t * cc.rate + cc.phase).max(0.0);
+            let s2 = s * s;
+            let s4 = s2 * s2;
+            let g = cc.c * (s4 * s4) * 0.5;
+            let cr = cc.base_r + g;
+            let cg = cc.base_g + g * 0.85;
+            let cbl = cc.base_b + g * 0.7;
+            Self::write_desert_cell(&self.lut, cells, cc.k, cr, cg, cbl, cc.floor, cc.edge, cc.dith, false);
         }
 
-        for s in &self.stars {
+        for s in &self.star_cells {
             let tw = if s.b > 0.35 {
-                0.72 + 0.28 * (t * s.rate + s.ph).sin()
+                0.72 + 0.28 * fast_sin(t * s.rate + s.ph)
             } else {
-                0.6 + 0.4 * (t * s.rate + s.ph).sin()
+                0.6 + 0.4 * fast_sin(t * s.rate + s.ph)
             };
             let v = s.b * tw;
-            self.fr[s.k] += v * s.tint[0];
-            self.fg[s.k] += v * s.tint[1];
-            self.fb[s.k] += v * s.tint[2];
-            self.floor[s.k] = 0.28;
+            let mut cr = s.base_r + v * s.tint[0];
+            let mut cg = s.base_g + v * s.tint[1];
+            let mut cbl = s.base_b + v * s.tint[2];
+            if s.air > 0.0 {
+                let a = s.air * (0.86 + 0.28 * noise2((s.x_n - t03) * 0.03, s.y_n));
+                cr += a * 0.3;
+                cg += a * 0.5;
+                cbl += a * 1.2;
+            }
+            Self::write_desert_cell(&self.lut, cells, s.k, cr, cg, cbl, 0.28, s.edge, s.dith, true);
         }
 
-        for l in &self.lamps {
-            let g = 0.42 + 0.14 * (t * l.rate + l.ph).sin() * (t * l.rate * 2.3 + l.ph * 3.0).sin();
-            self.fr[l.k] = g;
-            self.fg[l.k] = 0.85 * g;
-            self.fb[l.k] = 0.66 * g;
-            self.floor[l.k] = 0.12;
+        for l in &self.lamp_cells {
+            let g = 0.42 + 0.14 * fast_sin(t * l.rate + l.ph) * fast_sin(t * l.rate * 2.3 + l.ph * 3.0);
+            Self::write_desert_cell(&self.lut, cells, l.k, g, 0.85 * g, 0.66 * g, 0.12, l.edge, l.dith, false);
         }
 
         let n = ((t - 2.5) / 7.0).floor() as i32 + 1;
@@ -589,41 +749,11 @@ impl DesertNight {
                     continue;
                 }
                 let s = (1.0 - f) * fade_in * fade_out * 1.25;
-                self.fr[k] = self.fr[k].max(s * 0.9);
-                self.fg[k] = self.fg[k].max(s * 0.96);
-                self.fb[k] = self.fb[k].max(s);
-                self.floor[k] = self.floor[k].max(if s > 0.12 { 0.4 } else { 0.0 });
-            }
-        }
-
-        for r in 0..H {
-            let edge = smooth(101.0, 88.0, (r as f32 + 0.5) * INV_S);
-            for x in 0..W {
-                let k = r * W + x;
-                let cr = self.fr[k];
-                let cg = self.fg[k];
-                let cbl = self.fb[k];
-                let fl = self.floor[k];
-                let peak = cr.max(cg).max(cbl).max(1e-4);
-                let is_sky = self.mat[k] == SKY;
-                let level = clamp01(fl + (1.0 - fl) * peak.powf(if is_sky { 0.92 } else { 0.75 })) * edge;
-                let step = ((level * 3.0 + self.dith[k]).round() as i32).clamp(0, 3) as usize;
-                let off = k * 4;
-                if step == 0 {
-                    cells[off] = 255;
-                    cells[off + 1] = 0;
-                    cells[off + 2] = 0;
-                    cells[off + 3] = 0;
-                } else {
-                    let want = ((level + 0.06) / COVER[step]).min(1.0);
-                    let s = (0.3 + 0.7 * want) / peak;
-                    let idx = self.lut.nearest(clamp01(cr * s), clamp01(cg * s), clamp01(cbl * s)) as usize;
-                    let [pr, pg, pb] = PALETTE[idx];
-                    cells[off] = (step - 1) as u8;
-                    cells[off + 1] = pr;
-                    cells[off + 2] = pg;
-                    cells[off + 3] = pb;
-                }
+                let cr = self.k_r[k].max(s * 0.9);
+                let cg = self.k_g[k].max(s * 0.96);
+                let cbl = self.k_b[k].max(s);
+                let fl = self.floor0[k].max(if s > 0.12 { 0.4 } else { 0.0 });
+                Self::write_desert_cell(&self.lut, cells, k, cr, cg, cbl, fl, self.edge_r[py as usize], self.dith[k], true);
             }
         }
     }

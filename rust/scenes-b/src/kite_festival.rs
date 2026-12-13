@@ -1,6 +1,6 @@
 use crate::common::{
-    clamp01, fbm_p, hash, mix, smooth, write_halftone_cell, PaletteLut, BAYER, H, INV_S, N, SCALE,
-    W,
+    clamp01, fast_cos, fast_pow085, fast_sin, fbm_p, hash, mix, smooth, write_halftone_cell_peak,
+    PaletteLut, BAYER, H, INV_S, N, SCALE, W,
 };
 
 const HZ: f32 = 62.0;
@@ -153,12 +153,16 @@ pub struct KiteFestival {
     sk_b: Vec<f32>,
     dep: Vec<f32>,
     flo: Vec<f32>,
+    bg_cells: Vec<u8>,
     kites: Vec<Kite>,
     birds: Vec<Bird>,
     r_buf: Vec<f32>,
     g_buf: Vec<f32>,
     b_buf: Vec<f32>,
     f_buf: Vec<f32>,
+    dirty: Vec<usize>,
+    dirty_stamp: Vec<u32>,
+    frame_id: u32,
 }
 
 impl KiteFestival {
@@ -663,6 +667,27 @@ impl KiteFestival {
             });
         }
 
+        let mut bg_cells = vec![0u8; N * 4];
+        for r in 0..H {
+            let bayer_row = (r & 3) * 4;
+            for x in 0..W {
+                let k = r * W + x;
+                let cr = bg_r[k];
+                let cg = bg_g[k];
+                let cb = bg_b[k];
+                let floor = flo[k];
+                let peak = cr.max(cg).max(cb).max(1e-4);
+                let level = clamp01(floor + (1.0 - floor) * fast_pow085(peak) * 0.95);
+                let dither = BAYER[bayer_row + (x & 3)];
+                write_halftone_cell_peak(&mut bg_cells, k, cr, cg, cb, peak, level, dither, &lut);
+            }
+        }
+
+        let r_buf = bg_r.clone();
+        let g_buf = bg_g.clone();
+        let b_buf = bg_b.clone();
+        let f_buf = flo.clone();
+
         Self {
             lut,
             bg_r,
@@ -673,17 +698,30 @@ impl KiteFestival {
             sk_b,
             dep,
             flo,
+            bg_cells,
             kites,
             birds,
-            r_buf: vec![0.0; N],
-            g_buf: vec![0.0; N],
-            b_buf: vec![0.0; N],
-            f_buf: vec![0.0; N],
+            r_buf,
+            g_buf,
+            b_buf,
+            f_buf,
+            dirty: Vec::with_capacity(4096),
+            dirty_stamp: vec![0u32; N],
+            frame_id: 1,
         }
     }
 
-    #[inline]
+    #[inline(always)]
+    fn mark_dirty(&mut self, k: usize) {
+        if self.dirty_stamp[k] != self.frame_id {
+            self.dirty_stamp[k] = self.frame_id;
+            self.dirty.push(k);
+        }
+    }
+
+    #[inline(always)]
     fn blend(&mut self, k: usize, c0: f32, c1: f32, c2: f32, a: f32) {
+        self.mark_dirty(k);
         self.r_buf[k] += (c0 - self.r_buf[k]) * a;
         self.g_buf[k] += (c1 - self.g_buf[k]) * a;
         self.b_buf[k] += (c2 - self.b_buf[k]) * a;
@@ -723,6 +761,7 @@ impl KiteFestival {
             if a < 0.05 {
                 continue;
             }
+            self.mark_dirty(k);
             self.r_buf[k] *= 1.0 - a;
             self.g_buf[k] *= 1.0 - a;
             self.b_buf[k] *= 1.0 - a;
@@ -756,8 +795,8 @@ impl KiteFestival {
             }
             return;
         }
-        let ca = ang.cos();
-        let sa = ang.sin();
+        let ca = fast_cos(ang);
+        let sa = fast_sin(ang);
         let tri = if h > 1.8 { 0.26 * h + 0.5 } else { 0.0 };
         let tl = if h > 5.5 { h * 0.55 } else { 0.0 };
         let rad = ((h + tri + tl).max(w) + 1.5).ceil();
@@ -824,10 +863,12 @@ impl KiteFestival {
     }
 
     pub fn render(&mut self, t: f32, cells: &mut [u8]) {
-        self.r_buf.copy_from_slice(&self.bg_r);
-        self.g_buf.copy_from_slice(&self.bg_g);
-        self.b_buf.copy_from_slice(&self.bg_b);
-        self.f_buf.copy_from_slice(&self.flo);
+        self.frame_id = self.frame_id.wrapping_add(1);
+        if self.frame_id == 0 {
+            self.dirty_stamp.fill(0);
+            self.frame_id = 1;
+        }
+        cells.copy_from_slice(&self.bg_cells);
 
         let mut bird_drawn = false;
         for i in 0..self.kites.len() {
@@ -838,10 +879,9 @@ impl KiteFestival {
                     let b = &self.birds[bi];
                     let (bx, by, cells_arr): (f32, f32, &[(i32, i32)]) = if b.circle {
                         let a = t * 0.3 + b.p;
-                        let tip = if a.sin() > 0.0 { 1 } else { 0 };
-                        // Store inline slice via match
-                        let cx = 152.0 + b.r * 1.8 * a.cos();
-                        let cy = 24.0 + b.r * 0.5 * a.sin();
+                        let tip = if fast_sin(a) > 0.0 { 1 } else { 0 };
+                        let cx = 152.0 + b.r * 1.8 * fast_cos(a);
+                        let cy = 24.0 + b.r * 0.5 * fast_sin(a);
                         if tip == 1 {
                             (cx, cy, &[(0, 0), (-1, 0), (1, 0), (-2, 0), (2, 0), (-3, 1), (3, 0), (0, 1)])
                         } else {
@@ -849,8 +889,8 @@ impl KiteFestival {
                         }
                     } else {
                         let cx = (b.x + 75.0 + t * 4.5).rem_euclid(280.0) - 50.0;
-                        let cy = b.y + 1.2 * (t * 0.8 + b.p).sin();
-                        let flap = (t * 10.0 + b.p).sin();
+                        let cy = b.y + 1.2 * fast_sin(t * 0.8 + b.p);
+                        let flap = fast_sin(t * 10.0 + b.p);
                         if flap > 0.3 {
                             (cx, cy, &[(0, 0), (-1, 0), (1, 0), (-2, -1), (2, -1)])
                         } else if flap < -0.3 {
@@ -894,23 +934,23 @@ impl KiteFestival {
 
             let (cx, cy, ang, fl) = if k_cut != 0.0 {
                 let ph = (t / k_period + k_drop).rem_euclid(1.0);
-                let cx = k_x + 10.0 * (ph * 7.0 + k_p1).sin() - ph * 26.0;
+                let cx = k_x + 10.0 * fast_sin(ph * 7.0 + k_p1) - ph * 26.0;
                 let cy = -14.0 + ph * 96.0;
                 let ang = t * k_cut + k_p2;
-                let fl = (t * k_cut * 0.7 + k_p1).cos().abs().max(0.22);
-                self.draw_string(cx, cy, z, cx + 9.0 + 3.0 * (t * 3.0 + k_p1).sin(), cy - 14.0, z, true, z);
+                let fl = fast_cos(t * k_cut * 0.7 + k_p1).abs().max(0.22);
+                self.draw_string(cx, cy, z, cx + 9.0 + 3.0 * fast_sin(t * 3.0 + k_p1), cy - 14.0, z, true, z);
                 (cx, cy, ang, fl)
             } else {
-                let sw = (t * k_w1 + k_p1).sin();
-                let sw2 = (t * k_w2 + k_p2).sin();
+                let sw = fast_sin(t * k_w1 + k_p1);
+                let sw2 = fast_sin(t * k_w2 + k_p2);
                 let mut cx = k_x + k_amp * sw;
                 let mut cy = k_y + 0.6 * k_amp * sw2;
-                let mut ang = k_tilt + 0.2 * (t * k_w1 * 1.3 + k_p1 + 1.0).sin();
+                let mut ang = k_tilt + 0.2 * fast_sin(t * k_w1 * 1.3 + k_p1 + 1.0);
                 if k_dive {
                     let a = t * 0.9 + k_p2;
-                    cx += (2.0 + 4.0 * z) * a.sin();
-                    cy += (1.2 + 2.5 * z) * (2.0 * a).sin();
-                    ang += 0.45 * a.cos();
+                    cx += (2.0 + 4.0 * z) * fast_sin(a);
+                    cy += (1.2 + 2.5 * z) * fast_sin(2.0 * a);
+                    ang += 0.45 * fast_cos(a);
                 }
                 if let Some([hx, hy, hd]) = k_hand {
                     self.draw_string(hx, hy, hd, cx, cy, z, false, z);
@@ -922,18 +962,22 @@ impl KiteFestival {
             self.draw_kite(i, cx, cy, ang, fl, t);
         }
 
-        for r in 0..H {
-            for x in 0..W {
-                let k = r * W + x;
-                let cr = self.r_buf[k];
-                let cg = self.g_buf[k];
-                let cb = self.b_buf[k];
-                let floor = self.f_buf[k];
-                let peak = cr.max(cg).max(cb).max(1e-4);
-                let level = clamp01(floor + (1.0 - floor) * peak.powf(0.85) * 0.95);
-                let dither = BAYER[(r & 3) * 4 + (x & 3)];
-                write_halftone_cell(cells, k, r, x, cr, cg, cb, level, dither, &self.lut, &PALETTE);
-            }
+        for &k in &self.dirty {
+            let r = k / W;
+            let x = k - r * W;
+            let cr = self.r_buf[k];
+            let cg = self.g_buf[k];
+            let cb = self.b_buf[k];
+            let floor = self.f_buf[k];
+            let peak = cr.max(cg).max(cb).max(1e-4);
+            let level = clamp01(floor + (1.0 - floor) * fast_pow085(peak) * 0.95);
+            let dither = BAYER[(r & 3) * 4 + (x & 3)];
+            write_halftone_cell_peak(cells, k, cr, cg, cb, peak, level, dither, &self.lut);
+            self.r_buf[k] = self.bg_r[k];
+            self.g_buf[k] = self.bg_g[k];
+            self.b_buf[k] = self.bg_b[k];
+            self.f_buf[k] = self.flo[k];
         }
+        self.dirty.clear();
     }
 }

@@ -1,6 +1,6 @@
 use crate::common::{
-    clamp01, fbm, fbm_wrap, hash, mix, noise, smooth, PaletteLut, BAYER, COVER, H, INV_S, N, PI,
-    SCALE, W,
+    clamp01, fast_exp, fast_sin, fbm, fbm_wrap, hash, mix, noise, smooth, PaletteLut, PowLut,
+    BAYER, H, INV_COVER, INV_S, N, PI, SCALE, W,
 };
 
 const LOG_W: f32 = 200.0;
@@ -311,6 +311,7 @@ struct Drop {
 
 pub struct TokyoRain {
     lut: PaletteLut,
+    pow_lut: PowLut,
     mat: Vec<u8>,
     s_arr: Vec<f32>,
     hzr: Vec<f32>,
@@ -330,8 +331,8 @@ pub struct TokyoRain {
     drop_c_ks: [Vec<usize>; 3],
     drop_c_vs: [Vec<f32>; 3],
     drop_r: [[Vec<f32>; 3]; 3],
-    road_k: Vec<usize>,
-    sky_k: Vec<usize>,
+    road_krx: Vec<(usize, usize, usize, f32, f32, f32)>,
+    sky_krx: Vec<(usize, usize, f32)>,
     cloud: Vec<f32>,
     drops: Vec<Drop>,
     fr: Vec<f32>,
@@ -1330,8 +1331,30 @@ impl TokyoRain {
             }
         }
 
+        let road_krx: Vec<(usize, usize, usize, f32, f32, f32)> = road_k
+            .iter()
+            .map(|&k| {
+                let r = k / W;
+                let x = k - r * W;
+                let px = (x as f32 + 0.5) * INV_S;
+                let y = (r as f32 + 0.5) * INV_S;
+                let v = (y - HY_F) / (LOG_H - HY_F);
+                (k, r * W, x, px, y, v)
+            })
+            .collect();
+        let sky_krx: Vec<(usize, usize, f32)> = sky_k
+            .iter()
+            .map(|&k| {
+                let r = k / W;
+                let x = k - r * W;
+                let px = (x as f32 + 0.5) * INV_S;
+                (k, r * CW, px)
+            })
+            .collect();
+
         Self {
             lut: PaletteLut::new(&PALETTE),
+            pow_lut: PowLut::new(0.64, 0.95),
             mat,
             s_arr,
             hzr,
@@ -1351,8 +1374,8 @@ impl TokyoRain {
             drop_c_ks,
             drop_c_vs,
             drop_r,
-            road_k,
-            sky_k,
+            road_krx,
+            sky_krx,
             cloud,
             drops,
             fr: vec![0.0f32; N],
@@ -1413,15 +1436,13 @@ impl TokyoRain {
         }
 
         let drift = t * 0.9;
-        for &k in &self.sky_k {
-            let x = (k % W) as f32;
-            let r = k / W;
-            let sx = (x + 0.5) * INV_S + drift;
+        for &(k, row_cw, px) in &self.sky_krx {
+            let sx = px + drift;
             let ix_f = sx.floor();
             let fx = sx - ix_f;
             let ix = (ix_f as i32).rem_euclid(CW as i32) as usize;
-            let c0 = self.cloud[r * CW + ix];
-            let c1 = self.cloud[r * CW + ((ix + 1) % CW)];
+            let c0 = self.cloud[row_cw + ix];
+            let c1 = self.cloud[row_cw + if ix + 1 < CW { ix + 1 } else { 0 }];
             let c = 0.72 + 0.7 * smooth(0.35, 0.75, c0 + (c1 - c0) * fx);
             self.fr[k] *= c;
             self.fg[k] *= c;
@@ -1451,17 +1472,12 @@ impl TokyoRain {
         let bx0 = ((fx - 0.62 * fz - 1.0) * SCALE).floor().max(0.0) as usize;
         let bx1 = (((fx + 0.62 * fz + 1.0) * SCALE).ceil() as usize).min(W - 1);
 
-        for &k in &self.road_k {
-            let x = k % W;
-            let r = k / W;
-            let px = (x as f32 + 0.5) * INV_S;
-            let y = (r as f32 + 0.5) * INV_S;
-            let v = (y - HY_F) / (LOG_H - HY_F);
+        for &(k, row_w, x, px, y, v) in &self.road_krx {
             let wob = (noise(px * 0.07 + 7.0, y * 0.55 - t * 0.9) - 0.5) * (0.6 + 4.0 * v)
                 + (noise(px * 0.3, y * 1.3 - t * 2.1) - 0.5) * (0.3 + 1.2 * v);
             let sx = ((px + wob) * SCALE).clamp(0.0, W as f32 - 1.001);
             let sx_i = sx as usize;
-            let j = r * W + sx_i;
+            let j = row_w + sx_i;
             let f = sx - sx_i as f32;
             let dash = 0.3 + smooth(0.3, 0.65, noise(px * 0.09 + 3.0, y * (0.7 + 0.5 * v) - t * 1.5));
             let mut rr = self.rr[j] + (self.rr[j + 1] - self.rr[j]) * f;
@@ -1491,7 +1507,7 @@ impl TokyoRain {
         }
 
         for li in 0..LANTERNS.len() {
-            let sw = 0.05 * (t * 1.1 + LANTERNS[li][3]).sin() + 0.015 * (t * 2.7 + li as f32).sin();
+            let sw = 0.05 * fast_sin(t * 1.1 + LANTERNS[li][3]) + 0.015 * fast_sin(t * 2.7 + li as f32);
             let ls = LANTERNS[li][0];
             draw_lantern(li, sw, |k, r, g, b| {
                 if self.s_arr[k] > ls {
@@ -1500,7 +1516,7 @@ impl TokyoRain {
                 let f = if self.mat[k] == TOWER as u8 {
                     0.1
                 } else if self.s_arr[k] > 0.0 {
-                    1.0 - (-F / self.s_arr[k] / ZF).exp()
+                    1.0 - fast_exp(-F / self.s_arr[k] / ZF)
                 } else {
                     0.0
                 } * 0.3;
@@ -1603,8 +1619,8 @@ impl TokyoRain {
                         continue;
                     }
                     let d = (((x as f32 + 0.5) * INV_S - cx) / rad.max(0.6)).hypot((y - cy) / ry);
-                    let dr = (d - 1.0) / 0.35;
-                    let ring = (-dr * dr).exp() * b + if a < 0.12 && d < 0.6 { 0.5 } else { 0.0 };
+                    let dr = (d - 1.0) * (1.0 / 0.35);
+                    let ring = fast_exp(-dr * dr) * b + if a < 0.12 && d < 0.6 { 0.5 } else { 0.0 };
                     if ring < 0.02 {
                         continue;
                     }
@@ -1657,7 +1673,7 @@ impl TokyoRain {
                 cb = cb.max(0.0);
                 let peak = cr.max(cg).max(cb).max(1e-4);
                 let fl = FLOOR[self.mat[k] as usize] * (1.0 - self.hold[k]);
-                let level = clamp01(fl + (1.0 - fl) * peak.powf(0.64) * 0.95) * fade;
+                let level = clamp01(fl + (1.0 - fl) * self.pow_lut.get(peak)) * fade;
                 let mut step = (level * 3.0 + BAYER[(r & 3) * 4 + (x & 3)]).round().clamp(0.0, 3.0) as usize;
                 if rn > 0.22 {
                     let min_s = if rn > 0.55 { 2 } else { 1 };
@@ -1667,18 +1683,22 @@ impl TokyoRain {
                 }
                 let off = k * 4;
                 if step == 0 {
-                    cells[off] = 255;
-                    cells[off + 1] = 0;
-                    cells[off + 2] = 0;
-                    cells[off + 3] = 0;
+                    unsafe {
+                        *cells.get_unchecked_mut(off) = 255;
+                        *cells.get_unchecked_mut(off + 1) = 0;
+                        *cells.get_unchecked_mut(off + 2) = 0;
+                        *cells.get_unchecked_mut(off + 3) = 0;
+                    }
                 } else {
-                    let want = ((level + 0.06) / COVER[step]).min(1.0);
+                    let want = ((level + 0.06) * INV_COVER[step]).min(1.0);
                     let s = (0.3 + 0.7 * want) / peak;
-                    let rgb = self.lut.nearest_rgb(clamp01(cr * s), clamp01(cg * s), clamp01(cb * s));
-                    cells[off] = (step - 1) as u8;
-                    cells[off + 1] = rgb[0];
-                    cells[off + 2] = rgb[1];
-                    cells[off + 3] = rgb[2];
+                    let rgb = self.lut.nearest_rgb(cr * s, cg * s, cb * s);
+                    unsafe {
+                        *cells.get_unchecked_mut(off) = (step - 1) as u8;
+                        *cells.get_unchecked_mut(off + 1) = rgb[0];
+                        *cells.get_unchecked_mut(off + 2) = rgb[1];
+                        *cells.get_unchecked_mut(off + 3) = rgb[2];
+                    }
                 }
             }
         }

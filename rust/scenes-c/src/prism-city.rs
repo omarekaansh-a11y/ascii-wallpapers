@@ -1,5 +1,6 @@
 use crate::common::{
-    clamp01, fbm, hash, mix, smooth, write_halftone, PaletteLut, H, INV_S, N, SCALE, TAU, W,
+    clamp01, fast_exp, fast_sin, fbm, hash, mix, smooth, write_halftone_fast, PaletteLut, PowLut,
+    H, INV_S, N, SCALE, TAU, W,
 };
 
 const LOG_W: i32 = 200;
@@ -59,17 +60,19 @@ struct Block {
 
 pub struct PrismCity {
     lut: PaletteLut,
+    pow_lut: PowLut,
     mat: Vec<u8>,
     sr: Vec<f32>,
     sg: Vec<f32>,
     sb: Vec<f32>,
     flo: Vec<f32>,
-    win: Vec<f32>,
-    edge: Vec<f32>,
+    flicker_win: Vec<(usize, f32, f32, f32, f32, u8)>,
+    edge_cells: Vec<(usize, f32)>,
     stars: Vec<(usize, f32, f32)>,
     reds: Vec<(usize, usize, f32)>,
     ph1: Vec<f32>,
     ph2: Vec<f32>,
+    px_sin05: Vec<f32>,
     fr: Vec<f32>,
     fg: Vec<f32>,
     fb: Vec<f32>,
@@ -80,6 +83,9 @@ pub struct PrismCity {
     l_r: Vec<f32>,
     l_g: Vec<f32>,
     l_b: Vec<f32>,
+    static_cells: Vec<u8>,
+    dirty: Vec<u8>,
+    dirty_ks: Vec<usize>,
 }
 
 impl PrismCity {
@@ -372,19 +378,67 @@ impl PrismCity {
             }
         }
 
+        let mut flicker_win = Vec::new();
+        let mut edge_cells = Vec::new();
+        for k in 0..(WL * W) {
+            let wv = win[k];
+            if wv != 0.0 {
+                let s = wv.abs();
+                let (wr, wg, wb) = if wv > 0.0 {
+                    (s, s * 0.78, s * 0.42)
+                } else {
+                    (s * 0.82, s * 0.88, s)
+                };
+                if hash(k as i32, 22) < 0.7 {
+                    sr[k] += wr;
+                    sg[k] += wg;
+                    sb[k] += wb;
+                } else {
+                    let ph = hash(k as i32, 21) * LOOP;
+                    let mut mask = 0u8;
+                    for step in 0..4 {
+                        if hash(k as i32, 23 + step) < 0.55 {
+                            mask |= 1 << step;
+                        }
+                    }
+                    flicker_win.push((k, ph, wr, wg, wb, mask));
+                }
+            }
+            if edge[k] >= 0.0 {
+                edge_cells.push((k, edge[k]));
+            }
+        }
+        let mut px_sin05 = vec![0.0f32; W];
+        for x in 0..W {
+            let px = (x as f32 + 0.5) * INV_S;
+            px_sin05[x] = 1.7 * (px * 0.05).sin();
+        }
+
+        let lut = PaletteLut::new(&PALETTE);
+        let pow_lut = PowLut::new(0.85, 0.95);
+        let mut static_cells = vec![0u8; WL * W * 4];
+        for r in 0..WL {
+            for x in 0..W {
+                let k = r * W + x;
+                write_halftone_fast(&mut static_cells, &lut, &pow_lut, k, r, x, sr[k], sg[k], sb[k], flo[k], 1.0, false);
+            }
+        }
+
         Self {
-            lut: PaletteLut::new(&PALETTE),
+            lut,
+            pow_lut,
             mat,
             sr,
             sg,
             sb,
             flo,
-            win,
-            edge,
+            flicker_win,
+            edge_cells,
             stars,
             reds,
             ph1,
             ph2,
+            px_sin05,
             fr: vec![0.0f32; N],
             fg: vec![0.0f32; N],
             fb: vec![0.0f32; N],
@@ -395,6 +449,9 @@ impl PrismCity {
             l_r: vec![0.0f32; W * 8],
             l_g: vec![0.0f32; W * 8],
             l_b: vec![0.0f32; W * 8],
+            static_cells,
+            dirty: vec![0u8; WL * W],
+            dirty_ks: Vec::with_capacity(4096),
         }
     }
 
@@ -405,6 +462,7 @@ impl PrismCity {
         let r1 = (((ly + n) * SCALE).ceil() as usize).min(WL);
         let x0 = ((lx - n) * SCALE).floor().max(0.0) as usize;
         let x1 = (((lx + n) * SCALE).ceil() as usize).min(W);
+        let inv_rad = 1.0 / rad;
         for r in r0..r1 {
             let py = (r as f32 + 0.5) * INV_S;
             for x in x0..x1 {
@@ -413,10 +471,14 @@ impl PrismCity {
                     continue;
                 }
                 let dd = ((x as f32 + 0.5) * INV_S - lx).hypot(py - ly);
-                let g = a * (-dd / rad).exp();
+                let g = a * fast_exp(-dd * inv_rad);
                 self.fr[k] += g * gr;
                 self.fg[k] += g * gg;
                 self.fb[k] += g * gb;
+                if self.dirty[k] == 0 {
+                    self.dirty[k] = 1;
+                    self.dirty_ks.push(k);
+                }
             }
         }
     }
@@ -425,66 +487,60 @@ impl PrismCity {
         let tl = t.rem_euclid(LOOP);
         let run = (tl % 4.0) / 1.6;
         let ft = ((tl % 4.0) - 1.75) / 0.35;
-        let flare = (-ft * ft).exp();
+        let flare = fast_exp(-ft * ft);
         let blink: f32 = if tl % 1.5 < 0.3 { 1.0 } else { 0.15 };
         let head = ((tl / LOOP) * 300.0 + 130.0) % 300.0 - 10.0;
         let train = 4 * 13 - 1;
         let w1 = (TAU * 3.0) / LOOP;
         let w2 = (TAU * 2.0) / LOOP;
 
+        let wl_n = WL * W;
         self.ff.copy_from_slice(&self.flo);
-        for r in 0..WL {
-            for x in 0..W {
-                let k = r * W + x;
-                let mut cr = self.sr[k];
-                let mut cg = self.sg[k];
-                let mut cb = self.sb[k];
-                let wv = self.win[k];
-                if wv != 0.0 {
-                    let ph = hash(k as i32, 21) * LOOP;
-                    let on = if hash(k as i32, 22) < 0.7 {
-                        true
-                    } else {
-                        let step = ((tl + ph) / 3.0).floor() as i32 % 4;
-                        hash(k as i32, 23 + step) < 0.55
-                    };
-                    if on {
-                        let s = wv.abs();
-                        if wv > 0.0 {
-                            cr += s;
-                            cg += s * 0.78;
-                            cb += s * 0.42;
-                        } else {
-                            cr += s * 0.82;
-                            cg += s * 0.88;
-                            cb += s;
-                        }
-                    }
+        self.fr[..wl_n].copy_from_slice(&self.sr[..wl_n]);
+        self.fg[..wl_n].copy_from_slice(&self.sg[..wl_n]);
+        self.fb[..wl_n].copy_from_slice(&self.sb[..wl_n]);
+
+        self.dirty_ks.clear();
+        for &(k, ph, wr, wg, wb, mask) in &self.flicker_win {
+            let step = (((tl + ph) * (1.0 / 3.0)).floor() as i32 & 3) as u8;
+            if (mask >> step) & 1 != 0 {
+                self.fr[k] += wr;
+                self.fg[k] += wg;
+                self.fb[k] += wb;
+                if self.dirty[k] == 0 {
+                    self.dirty[k] = 1;
+                    self.dirty_ks.push(k);
                 }
-                let e = self.edge[k];
-                if e >= 0.0 && run < 1.5 {
-                    let hold = if run <= 1.0 { 1.0 } else { smooth(1.5, 1.0, run) };
-                    let g = if e <= run {
-                        0.3 + 0.7 * (-(run - e) * 10.0).exp()
-                    } else {
-                        let et = (e - run) * 40.0;
-                        (-et * et).exp()
-                    } * hold;
-                    cr += g;
-                    cg += g;
-                    cb += g;
+            }
+        }
+        if run < 1.5 {
+            let hold = if run <= 1.0 { 1.0 } else { smooth(1.5, 1.0, run) };
+            for &(k, e) in &self.edge_cells {
+                let g = if e <= run {
+                    0.3 + 0.7 * fast_exp(-(run - e) * 10.0)
+                } else {
+                    let et = (e - run) * 40.0;
+                    fast_exp(-et * et)
+                } * hold;
+                self.fr[k] += g;
+                self.fg[k] += g;
+                self.fb[k] += g;
+                if self.dirty[k] == 0 {
+                    self.dirty[k] = 1;
+                    self.dirty_ks.push(k);
                 }
-                self.fr[k] = cr;
-                self.fg[k] = cg;
-                self.fb[k] = cb;
             }
         }
 
         for &(k, rate, ph) in &self.stars {
-            let s = 0.35 + 0.3 * ((TAU * rate * tl) / LOOP * 3.0 + ph).sin();
+            let s = 0.35 + 0.3 * fast_sin((TAU * rate * tl) / LOOP * 3.0 + ph);
             self.fr[k] = self.fr[k].max(s * 0.9);
             self.fg[k] = self.fg[k].max(s * 0.93);
             self.fb[k] = self.fb[k].max(s);
+            if self.dirty[k] == 0 {
+                self.dirty[k] = 1;
+                self.dirty_ks.push(k);
+            }
         }
 
         let n_reds = self.reds.len();
@@ -495,6 +551,10 @@ impl PrismCity {
                 self.fr[k] = 1.0;
                 self.fg[k] = 0.3;
                 self.fb[k] = 0.25;
+                if self.dirty[k] == 0 {
+                    self.dirty[k] = 1;
+                    self.dirty_ks.push(k);
+                }
                 self.glow((x as f32 + 0.5) * INV_S, (r as f32 + 0.5) * INV_S, 1.2, 0.35, 1.0, 0.25, 0.2, false);
             }
         }
@@ -530,6 +590,10 @@ impl PrismCity {
                 self.fg[k] = cg;
                 self.fb[k] = cb;
                 self.ff[k] = 0.1;
+                if self.dirty[k] == 0 {
+                    self.dirty[k] = 1;
+                    self.dirty_ks.push(k);
+                }
             }
         }
         if head >= 0.0 && head < LOG_W as f32 + 6.0 {
@@ -541,6 +605,10 @@ impl PrismCity {
         self.fr[bk] += bv;
         self.fg[bk] += bv;
         self.fb[bk] += bv;
+        if self.dirty[bk] == 0 {
+            self.dirty[bk] = 1;
+            self.dirty_ks.push(bk);
+        }
         self.glow(TX, APEX - 0.5, 1.4 + 2.2 * flare, 0.3 * blink + 0.75 * flare, 1.0, 0.98, 0.95, true);
 
         self.lc.fill(0);
@@ -583,30 +651,38 @@ impl PrismCity {
             let d = y - WL_F;
             let src = WL_F - 0.5 - d * 2.1 - d * d * 0.015;
             let near = d / (LOG_H - WL_F);
+            let sy0 = ((src * SCALE).round() as i32).clamp(0, WL as i32 - 1) as usize * W;
+            let sy1 = (((src - 1.2) * SCALE).round() as i32).clamp(0, WL as i32 - 1) as usize * W;
+            let sy2 = (((src - 2.4) * SCALE).round() as i32).clamp(0, WL as i32 - 1) as usize * W;
+            let haze = fast_exp(-d / 2.2) * 0.06;
+            let cr_base = 0.045 - 0.015 * near;
+            let cg_base = 0.085 - 0.025 * near;
+            let cb_base = 0.2 - 0.06 * near;
+            let wob_amp = 0.6 + 2.6 * near;
+            let l_near = 0.85 - 0.3 * near;
+            let y13 = y * 1.3 - w1 * tl;
+            let y07 = -y * 0.7 + w2 * tl;
+            let y08 = y * 0.8 - w1 * 2.0 * tl;
+            let y037 = y * 0.37 + w2 * tl;
+            let y11 = y * 1.1 - w1 * 2.0 * tl;
+
             for x in 0..W {
                 let px = (x as f32 + 0.5) * INV_S;
                 let k = r * W + x;
-                let w = 0.55 * (px * 0.09 + y * 1.3 + self.ph1[k] - w1 * tl).sin()
-                    + 0.45 * (px * 0.04 - y * 0.7 + self.ph2[k] + w2 * tl).sin();
+                let w = 0.55 * fast_sin(px * 0.09 + y13 + self.ph1[k])
+                    + 0.45 * fast_sin(px * 0.04 + y07 + self.ph2[k]);
                 let swell = 0.5 + 0.45 * w;
-                let mut cr = (0.045 - 0.015 * near) * swell;
-                let mut cg = (0.085 - 0.025 * near) * swell;
-                let mut cb = (0.2 - 0.06 * near) * swell;
-                let wob = (0.55 * (y * 0.8 + 1.7 * (px * 0.05).sin() - w1 * 2.0 * tl).sin()
-                    + 0.45 * (y * 0.37 + px * 0.03 + w2 * tl).sin())
-                    * (0.6 + 2.6 * near);
+                let mut cr = cr_base * swell;
+                let mut cg = cg_base * swell;
+                let mut cb = cb_base * swell;
+                let wob = (0.55 * fast_sin(y08 + self.px_sin05[x])
+                    + 0.45 * fast_sin(y037 + px * 0.03))
+                    * wob_amp;
                 let sx = (((px + wob) * SCALE).round() as i32).clamp(0, W as i32 - 1) as usize;
-                let mut rr = 0.0f32;
-                let mut gg = 0.0f32;
-                let mut bb = 0.0f32;
-                for i in 0..3 {
-                    let sy = (((src - i as f32 * 1.2) * SCALE).round() as i32).clamp(0, WL as i32 - 1) as usize;
-                    let j = sy * W + sx;
-                    rr += self.fr[j];
-                    gg += self.fg[j];
-                    bb += self.fb[j];
-                }
-                let dash = 0.3 + 0.9 * smooth(-0.2, 0.6, (y * 1.1 + self.ph2[k] - w1 * 2.0 * tl).sin());
+                let mut rr = self.fr[sy0 + sx] + self.fr[sy1 + sx] + self.fr[sy2 + sx];
+                let mut gg = self.fg[sy0 + sx] + self.fg[sy1 + sx] + self.fg[sy2 + sx];
+                let mut bb = self.fb[sy0 + sx] + self.fb[sy1 + sx] + self.fb[sy2 + sx];
+                let dash = 0.3 + 0.9 * smooth(-0.2, 0.6, fast_sin(y11 + self.ph2[k]));
                 let ma = 0.16 * (0.5 + 0.5 * swell + 0.3 * dash);
                 rr *= ma;
                 gg *= ma;
@@ -614,24 +690,20 @@ impl PrismCity {
                 let start = sx * 8;
                 let end = start + self.lc[sx] as usize;
                 for i in start..end {
-                    let dm = (WL_F - self.l_row[i]) / 2.1;
+                    let dm = (WL_F - self.l_row[i]) * (1.0 / 2.1);
                     let g = self.l_a[i]
                         * dash
                         * smooth(-1.5, dm * 0.4 + 0.5, d)
-                        * (-(d - dm).max(0.0) / 9.0).exp()
-                        * (0.85 - 0.3 * near);
+                        * fast_exp(-(d - dm).max(0.0) * (1.0 / 9.0))
+                        * l_near;
                     rr += self.l_r[i] * g;
                     gg += self.l_g[i] * g;
                     bb += self.l_b[i] * g;
                 }
                 let kill = 1.0 - 0.85 * clamp01((rr - bb) * 3.0);
-                cr = cr * kill + rr;
-                cg = cg * kill + gg;
-                cb = cb * kill + bb;
-                let haze = (-d / 2.2).exp() * 0.06;
-                cr += haze * 0.7;
-                cg += haze * 0.85;
-                cb += haze;
+                cr = cr * kill + rr + haze * 0.7;
+                cg = cg * kill + gg + haze * 0.85;
+                cb = cb * kill + bb + haze;
                 self.fr[k] = cr;
                 self.fg[k] = cg;
                 self.fb[k] = cb;
@@ -639,17 +711,34 @@ impl PrismCity {
             }
         }
 
-        for r in 0..H {
-            let fade = if r >= WL {
-                smooth(LOG_H, LOG_H - 16.0, (r as f32 + 0.5) * INV_S)
-            } else {
-                1.0
-            };
+        cells[..wl_n * 4].copy_from_slice(&self.static_cells);
+        for &k in &self.dirty_ks {
+            self.dirty[k] = 0;
+            let r = k / W;
+            let x = k - r * W;
+            write_halftone_fast(
+                cells,
+                &self.lut,
+                &self.pow_lut,
+                k,
+                r,
+                x,
+                self.fr[k],
+                self.fg[k],
+                self.fb[k],
+                self.ff[k],
+                1.0,
+                false,
+            );
+        }
+        for r in WL..H {
+            let fade = smooth(LOG_H, LOG_H - 16.0, (r as f32 + 0.5) * INV_S);
             for x in 0..W {
                 let k = r * W + x;
-                write_halftone(
+                write_halftone_fast(
                     cells,
-                    &mut self.lut,
+                    &self.lut,
+                    &self.pow_lut,
                     k,
                     r,
                     x,

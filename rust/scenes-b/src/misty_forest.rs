@@ -1,6 +1,6 @@
 use crate::common::{
-    clamp01, fbm_p, hash, mix, noise_p, smooth, write_halftone_cell, PaletteLut, BAYER, H, INV_S,
-    N, SCALE, W,
+    clamp01, fast_pow090, fast_sin, fbm_p, hash, mix, noise_p, smooth,
+    write_halftone_cell_peak, PaletteLut, BAYER, H, INV_S, N, SCALE, W,
 };
 
 const SUN_X: f32 = 146.0;
@@ -67,7 +67,13 @@ pub struct MistyForest {
     ray_a: Vec<f32>,
     ray_b: Vec<f32>,
     motes: Vec<(f32, f32, f32, f32, f32)>,
-    mote: Vec<f32>,
+    bg_cells: Vec<u8>,
+    cloud_r: Vec<f32>,
+    cloud_g: Vec<f32>,
+    cloud_b: Vec<f32>,
+    ray_fall: Vec<f32>,
+    mote_exp: Vec<f32>,
+    is_static: Vec<u8>,
 }
 
 impl MistyForest {
@@ -402,6 +408,45 @@ impl MistyForest {
             motes.push((hash(i, 1) * 200.0, 50.0 + hash(i, 2) * 44.0, 0.3 + hash(i, 3) * 0.8, hash(i, 4) * 6.28, hash(i, 5)));
         }
 
+        let mut bg_cells = vec![0u8; N * 4];
+        let mut cloud_r = vec![0.0f32; N];
+        let mut cloud_g = vec![0.0f32; N];
+        let mut cloud_b = vec![0.0f32; N];
+        let mut ray_fall = vec![0.0f32; N];
+        let mut mote_exp = vec![0.0f32; N];
+        let mut is_static = vec![0u8; N];
+
+        for r in 0..H {
+            let bayer_row = (r & 3) * 4;
+            for x in 0..W {
+                let k = r * W + x;
+                let w = (-dist[k] / 40.0).exp();
+                cloud_r[k] = mix(0.26, 0.95, w);
+                cloud_g[k] = mix(0.38, 0.72, w);
+                cloud_b[k] = mix(0.42, 0.45, w);
+                if ray_amt[k] > 0.01 && dist[k] > SUN_R {
+                    ray_fall[k] = (-dist[k] / 80.0).exp() * smooth(SUN_R, 12.0, dist[k]) * ray_amt[k] * 2.2;
+                }
+                mote_exp[k] = (-dist[k] / 90.0).exp();
+
+                let stat = fog_amt[k] <= 0.01
+                    && !(cloud_amt[k] > 0.01 && r < CH_R)
+                    && !(ray_amt[k] > 0.01 && dist[k] > SUN_R)
+                    && floor_lit[k] <= 0.01;
+                if stat {
+                    is_static[k] = 1;
+                    let cr = sr[k];
+                    let cg = sg[k];
+                    let cb = sb[k];
+                    let floor = lift[k];
+                    let peak = cr.max(cg).max(cb).max(1e-4);
+                    let level = clamp01(floor + (1.0 - floor) * fast_pow090(peak) * 0.95);
+                    let dither = BAYER[bayer_row + (x & 3)];
+                    write_halftone_cell_peak(&mut bg_cells, k, cr, cg, cb, peak, level, dither, &lut);
+                }
+            }
+        }
+
         Self {
             lut,
             sr,
@@ -421,28 +466,35 @@ impl MistyForest {
             ray_a,
             ray_b,
             motes,
-            mote: vec![0.0; N],
+            bg_cells,
+            cloud_r,
+            cloud_g,
+            cloud_b,
+            ray_fall,
+            mote_exp,
+            is_static,
         }
     }
 
     pub fn render(&mut self, t: f32, cells: &mut [u8]) {
-        self.mote.fill(0.0);
-        for &(mx, my, sp, ph, sz) in &self.motes {
-            let x = ((mx + t * sp + 2.5 * (t * 0.4 + ph).sin()).rem_euclid(200.0) * SCALE).floor() as usize % W;
-            let y = ((my + 2.0 * (t * 0.3 + ph * 1.7).sin() - (t * sp * 0.2).rem_euclid(6.0)) * SCALE).floor() as i32;
-            if y < 0 || y >= H as i32 {
-                continue;
-            }
-            self.mote[(y as usize) * W + x] = 0.5 + 0.5 * sz;
-        }
-
-        let shift_a = 2.0 * (t * 0.35).sin();
+        let shift_a = 2.0 * fast_sin(t * 0.35);
         let shift_b = -t * 1.6;
-        let pulse = 0.88 + 0.12 * (t * 0.7).sin();
+        let pulse = 0.88 + 0.12 * fast_sin(t * 0.7);
+        let t_scale = t * SCALE;
+        let cloud_u_off = t * 0.6 * SCALE;
+
+        cells.copy_from_slice(&self.bg_cells);
 
         for r in 0..H {
+            let row_off = r * W;
+            let fog_row = r * FW;
+            let bayer_row = (r & 3) * 4;
+            let in_ch = r < CH_R;
             for x in 0..W {
-                let k = r * W + x;
+                let k = row_off + x;
+                if self.is_static[k] != 0 {
+                    continue;
+                }
                 let mut cr = self.sr[k];
                 let mut cg = self.sg[k];
                 let mut cb = self.sb[k];
@@ -450,11 +502,11 @@ impl MistyForest {
 
                 let fa = self.fog_amt[k];
                 if fa > 0.01 {
-                    let u = x as f32 + t * self.fog_speed[k] * SCALE;
+                    let u = x as f32 + t_scale * self.fog_speed[k];
                     let ui = u.floor() as usize;
                     let uf = u - ui as f32;
-                    let f0 = self.fog[r * FW + (ui % FW)];
-                    let f1 = self.fog[r * FW + ((ui + 1) % FW)];
+                    let f0 = self.fog[fog_row + (ui % FW)];
+                    let f1 = self.fog[fog_row + ((ui + 1) % FW)];
                     let a = (f0 + (f1 - f0) * uf) * fa;
                     cr = mix(cr, fog_r(s), a);
                     cg = mix(cg, fog_g(s), a);
@@ -462,68 +514,78 @@ impl MistyForest {
                 }
 
                 let ca = self.cloud_amt[k];
-                if ca > 0.01 && r < CH_R {
-                    let u = x as f32 + t * 0.6 * SCALE;
+                if ca > 0.01 && in_ch {
+                    let u = x as f32 + cloud_u_off;
                     let ui = u.floor() as usize;
                     let uf = u - ui as f32;
-                    let c0 = self.cloud[r * FW + (ui % FW)];
-                    let c1 = self.cloud[r * FW + ((ui + 1) % FW)];
+                    let c0 = self.cloud[fog_row + (ui % FW)];
+                    let c1 = self.cloud[fog_row + ((ui + 1) % FW)];
                     let a = (c0 + (c1 - c0) * uf) * ca;
                     if a > 0.005 {
-                        let w = (-self.dist[k] / 40.0).exp();
-                        cr = mix(cr, mix(0.26, 0.95, w), a);
-                        cg = mix(cg, mix(0.38, 0.72, w), a);
-                        cb = mix(cb, mix(0.42, 0.45, w), a);
+                        cr = mix(cr, self.cloud_r[k], a);
+                        cg = mix(cg, self.cloud_g[k], a);
+                        cb = mix(cb, self.cloud_b[k], a);
                     }
                 }
 
-                let ra = self.ray_amt[k];
+                let rf = self.ray_fall[k];
                 let fl = self.floor_lit[k];
-                let mut beam = 0.0f32;
-                if ra > 0.01 || fl > 0.01 {
+                if rf > 0.0 || fl > 0.01 {
                     let ai = self.abin[k];
                     let ia = ((ai + shift_a).floor() as i32).rem_euclid(RA as i32) as usize;
                     let ib = ((ai + shift_b).floor() as i32).rem_euclid(RA as i32) as usize;
-                    beam = self.ray_a[ia] * (0.6 + 0.4 * self.ray_b[ib]) * pulse;
-                }
-                if ra > 0.01 && self.dist[k] > SUN_R {
-                    let fall = (-self.dist[k] / 80.0).exp() * smooth(SUN_R, 12.0, self.dist[k]);
-                    let b = (beam - 0.3) * fall * ra * 2.2;
-                    if b > 0.0 {
-                        cr += b * 1.05;
-                        cg += b * 0.8;
-                        cb += b * 0.42;
-                    } else {
-                        let dim = 1.0 + b;
-                        cr *= dim;
-                        cg *= dim;
-                        cb *= dim;
+                    let beam = self.ray_a[ia] * (0.6 + 0.4 * self.ray_b[ib]) * pulse;
+                    if rf > 0.0 {
+                        let b = (beam - 0.3) * rf;
+                        if b > 0.0 {
+                            cr += b * 1.05;
+                            cg += b * 0.8;
+                            cb += b * 0.42;
+                        } else {
+                            let dim = 1.0 + b;
+                            cr *= dim;
+                            cg *= dim;
+                            cb *= dim;
+                        }
                     }
-                }
-                if fl > 0.01 {
-                    let b = beam * fl * 1.1;
-                    cr += b;
-                    cg += b * 0.78;
-                    cb += b * 0.4;
-                }
-
-                let mut floor = self.lift[k];
-                if self.mote[k] != 0.0 && self.dist[k] > 6.0 {
-                    let ia = ((self.abin[k] + shift_a).floor() as i32).rem_euclid(RA as i32) as usize;
-                    let lit = self.ray_a[ia] * (-self.dist[k] / 90.0).exp();
-                    let v = self.mote[k] * (0.1 + 1.6 * lit) * (self.ray_amt[k] * 2.0).min(1.0);
-                    if v > 0.18 {
-                        cr = cr.max(v * 1.05);
-                        cg = cg.max(v * 0.97);
-                        cb = cb.max(v * 0.7);
-                        floor = 0.3;
+                    if fl > 0.01 {
+                        let b = beam * fl * 1.1;
+                        cr += b;
+                        cg += b * 0.78;
+                        cb += b * 0.4;
                     }
                 }
 
+                let floor = self.lift[k];
                 let peak = cr.max(cg).max(cb).max(1e-4);
-                let level = clamp01(floor + (1.0 - floor) * peak.powf(0.9) * 0.95);
+                let level = clamp01(floor + (1.0 - floor) * fast_pow090(peak) * 0.95);
+                let dither = BAYER[bayer_row + (x & 3)];
+                write_halftone_cell_peak(cells, k, cr, cg, cb, peak, level, dither, &self.lut);
+            }
+        }
+
+        for &(mx, my, sp, ph, sz) in &self.motes {
+            let x = ((mx + t * sp + 2.5 * fast_sin(t * 0.4 + ph)).rem_euclid(200.0) * SCALE).floor() as usize % W;
+            let y = ((my + 2.0 * fast_sin(t * 0.3 + ph * 1.7) - (t * sp * 0.2).rem_euclid(6.0)) * SCALE).floor() as i32;
+            if y < 0 || y >= H as i32 {
+                continue;
+            }
+            let r = y as usize;
+            let k = r * W + x;
+            if self.dist[k] <= 6.0 {
+                continue;
+            }
+            let ia = ((self.abin[k] + shift_a).floor() as i32).rem_euclid(RA as i32) as usize;
+            let lit = self.ray_a[ia] * self.mote_exp[k];
+            let v = (0.5 + 0.5 * sz) * (0.1 + 1.6 * lit) * (self.ray_amt[k] * 2.0).min(1.0);
+            if v > 0.18 {
+                let cr = v * 1.05;
+                let cg = v * 0.97;
+                let cb = v * 0.7;
+                let peak = cr.max(cg).max(cb).max(1e-4);
+                let level = clamp01(0.3 + 0.7 * fast_pow090(peak) * 0.95);
                 let dither = BAYER[(r & 3) * 4 + (x & 3)];
-                write_halftone_cell(cells, k, r, x, cr, cg, cb, level, dither, &self.lut, &PALETTE);
+                write_halftone_cell_peak(cells, k, cr, cg, cb, peak, level, dither, &self.lut);
             }
         }
     }

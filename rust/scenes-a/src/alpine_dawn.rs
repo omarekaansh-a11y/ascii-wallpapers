@@ -1,5 +1,6 @@
 use crate::common::{
-    clamp01, fbm_p, hash, mix, noise_p, ridged, smooth, PaletteLut, H, INV_S, N, SCALE, W,
+    clamp01, fast_exp_neg, fast_pow110, fast_sin, fbm_p, hash, mix, noise2, ridged, smooth,
+    PaletteLut, BAYER, COVER, H, INV_S, N, SCALE, W,
 };
 
 const PALETTE: [[u8; 3]; 46] = [
@@ -115,12 +116,24 @@ pub struct AlpineDawn {
     ar: Vec<f32>,
     ag: Vec<f32>,
     ab: Vec<f32>,
-    fr: Vec<f32>,
-    fg_buf: Vec<f32>,
-    fb: Vec<f32>,
-    floor: Vec<f32>,
-    fade: Vec<f32>,
     wisp: [f32; W],
+    static_cells: Vec<u8>,
+    is_static: Vec<u8>,
+    m_amb: Vec<f32>,
+    m_wood: Vec<f32>,
+    m_haze: Vec<f32>,
+    cloud_b: Vec<f32>,
+    sun_a: Vec<f32>,
+    star_amp: Vec<f32>,
+    star_freq: Vec<f32>,
+    star_phase: Vec<f32>,
+    mist_e: [f32; W],
+    mist_near: [f32; W],
+    cloud_x_w: [f32; W],
+    water_road: Vec<f32>,
+    water_deep: Vec<f32>,
+    water_fade: [f32; H],
+    water_refl: [f32; H],
 }
 
 impl AlpineDawn {
@@ -359,8 +372,131 @@ impl AlpineDawn {
             }
         }
 
+        let lut = PaletteLut::new(&PALETTE);
+
+        let mut mist_e = [0.0f32; W];
+        let mut mist_near = [0.0f32; W];
+        let mut cloud_x_w = [0.0f32; W];
+        for x in 0..W {
+            let lx = (x as f32 + 0.5) * INV_S;
+            mist_e[x] = smooth(20.0, 170.0, lx);
+            mist_near[x] = (-(lx - SUN_X).abs() / 22.0).exp() * 0.3;
+            cloud_x_w[x] = 0.35 + 0.65 * smooth(40.0, 150.0, lx);
+        }
+
+        let mut m_amb = vec![0.0f32; SR * W];
+        let mut m_wood = vec![0.0f32; SR * W];
+        let mut m_haze = vec![0.0f32; SR * W];
+        let mut cloud_b = vec![0.0f32; SR * W];
+        let mut sun_a = vec![0.0f32; SR * W];
+        let mut star_amp = vec![0.0f32; SR * W];
+        let mut star_freq = vec![0.0f32; SR * W];
+        let mut star_phase = vec![0.0f32; SR * W];
+        let mut ar = vec![0.0f32; SR * W];
+        let mut ag = vec![0.0f32; SR * W];
+        let mut ab = vec![0.0f32; SR * W];
+        let mut static_cells = vec![255u8; N * 4];
+        let mut is_static = vec![0u8; N];
+
+        for r in 0..SR {
+            let y = (r as f32 + 0.5) * INV_S;
+            for x in 0..W {
+                let k = r * W + x;
+                let lx = (x as f32 + 0.5) * INV_S;
+                let z = depth[k];
+                if z != 0.0 {
+                    m_amb[k] = (0.55 + 0.45 * up[k]) * (0.55 + 0.5 * smooth(4.0, 34.0, alt[k]));
+                    m_wood[k] = smooth(9.0, 4.0, alt[k]) * smooth(110.0, 75.0, z);
+                    let fog = smooth(16.0, 3.0, alt[k]) * smooth(70.0, 150.0, z) * 0.6;
+                    m_haze[k] = fog.max(clamp01(1.0 - (-(z - SHORE_Z) / 260.0).exp()) * 0.45);
+                } else {
+                    if y < 34.0 && hash(x as i32, (r * 3 + 11) as i32) > 0.985 {
+                        star_freq[k] = 1.5 + hash(x as i32, r as i32) * 3.0;
+                        star_phase[k] = hash(r as i32, x as i32) * 6.28;
+                        star_amp[k] = smooth(150.0, 40.0, lx) * smooth(34.0, 6.0, y) * 0.75;
+                    }
+                    if r < CR {
+                        let dx = lx - SUN_X;
+                        let dy = (y - SUN_Y) * 1.6;
+                        let g = (-(dx * dx + dy * dy).sqrt() / 55.0).exp();
+                        cloud_b[k] = clamp01(0.25 + 0.9 * g);
+                    }
+                    let dx = lx - SUN_X;
+                    let dy = y - SUN_Y;
+                    let ds = (dx * dx + dy * dy).sqrt();
+                    if ds < 4.5 {
+                        sun_a[k] = smooth(4.5, 3.3, ds);
+                    }
+                }
+                if r < M0 && y >= tree_top[x] {
+                    let s = 0.4 + 0.6 * hash((x * 7) as i32, (r * 3) as i32);
+                    let cr = 0.04 + 0.03 * s;
+                    let cg = 0.06 + 0.04 * s;
+                    let cbl = 0.1 + 0.05 * s;
+                    ar[k] = cr;
+                    ag[k] = cg;
+                    ab[k] = cbl;
+                    if fg[k] == 0 {
+                        is_static[k] = 1;
+                        Self::write_cell(&lut, &mut static_cells, k, r, x, cr, cg, cbl, 0.0, 1.0);
+                    }
+                }
+            }
+        }
+
+        let mut water_fade = [1.0f32; H];
+        let mut water_refl = [0.0f32; H];
+        let mut water_road = vec![0.0f32; LR * W];
+        let mut water_deep = vec![0.0f32; LR * W];
+        for r in SHORE..H {
+            let y = (r as f32 + 0.5) * INV_S;
+            let d = (y - 62.0) / 38.0;
+            water_fade[r] = smooth(102.0, 78.0, y);
+            water_refl[r] = 0.68 - 0.32 * d;
+            let road_w = 1.5 + (y - 62.0) * 0.45;
+            for x in 0..W {
+                let lx = (x as f32 + 0.5) * INV_S;
+                let k = r * W + x;
+                let lk = (r - SHORE) * W + x;
+                let road_q = (lx - SUN_X) / road_w;
+                water_road[lk] = (-road_q * road_q).exp();
+                water_deep[lk] = (hz[k] - 0.5) * 0.1 * d;
+                if r == SHORE && fg[k] == 0 {
+                    is_static[k] = 1;
+                    Self::write_cell(&lut, &mut static_cells, k, r, x, 0.06, 0.12, 0.14, 0.0, 1.0);
+                }
+            }
+        }
+
+        for k in 0..N {
+            if fg[k] == 0 {
+                continue;
+            }
+            is_static[k] = 1;
+            let r = k / W;
+            let x = k % W;
+            let s = fg_shade[k];
+            let mut cr = 0.02 + 0.05 * s;
+            let mut cg = 0.04 + 0.06 * s;
+            let mut cbl = 0.05 + 0.06 * s;
+            let mut fl = 0.0;
+            let e = fg_rim[k];
+            if e > 0.0 && (s - 1.0).abs() < 1e-4 {
+                cr = mix(cr, 0.62, e);
+                cg = mix(cg, 0.4, e);
+                cbl = mix(cbl, 0.38, e);
+                fl = 0.12 * e;
+            } else if e > 0.0 && (s - 0.5).abs() < 1e-4 {
+                cr = mix(cr, 0.2, e);
+                cg = mix(cg, 0.22, e);
+                cbl = mix(cbl, 0.36, e);
+                fl = 0.22 * e;
+            }
+            Self::write_cell(&lut, &mut static_cells, k, r, x, cr, cg, cbl, fl, 1.0);
+        }
+
         Self {
-            lut: PaletteLut::new(&PALETTE),
+            lut,
             depth,
             alt,
             sun,
@@ -379,35 +515,94 @@ impl AlpineDawn {
             sky_g,
             sky_b,
             glow_a,
-            ar: vec![0.0; SR * W],
-            ag: vec![0.0; SR * W],
-            ab: vec![0.0; SR * W],
-            fr: vec![0.0; N],
-            fg_buf: vec![0.0; N],
-            fb: vec![0.0; N],
-            floor: vec![0.0; N],
-            fade: vec![1.0; N],
+            ar,
+            ag,
+            ab,
             wisp: [0.0; W],
+            static_cells,
+            is_static,
+            m_amb,
+            m_wood,
+            m_haze,
+            cloud_b,
+            sun_a,
+            star_amp,
+            star_freq,
+            star_phase,
+            mist_e,
+            mist_near,
+            cloud_x_w,
+            water_road,
+            water_deep,
+            water_fade,
+            water_refl,
+        }
+    }
+
+    #[inline(always)]
+    fn write_cell(
+        lut: &PaletteLut,
+        cells: &mut [u8],
+        k: usize,
+        r: usize,
+        x: usize,
+        cr: f32,
+        cg: f32,
+        cb: f32,
+        fl: f32,
+        fade: f32,
+    ) {
+        let peak = cr.max(cg).max(cb).max(1e-4);
+        let level = clamp01(fl + (1.0 - fl) * fast_pow110(peak)) * fade;
+        let step = ((level * 3.0 + BAYER[((r & 3) << 2) | (x & 3)]).round() as i32)
+            .clamp(0, 3) as usize;
+        let off = k * 4;
+        unsafe {
+            if step == 0 {
+                *cells.get_unchecked_mut(off) = 255;
+                *cells.get_unchecked_mut(off + 1) = 0;
+                *cells.get_unchecked_mut(off + 2) = 0;
+                *cells.get_unchecked_mut(off + 3) = 0;
+            } else {
+                let want = ((level + 0.06) / *COVER.get_unchecked(step)).min(1.0);
+                let s = ((0.3 + 0.7 * want) * mix(0.5, 1.0, smooth(0.08, 0.5, peak))) / peak;
+                let [pr, pg, pb] = lut.nearest_rgb(cr * s, cg * s, cb * s);
+                *cells.get_unchecked_mut(off) = (step - 1) as u8;
+                *cells.get_unchecked_mut(off + 1) = pr;
+                *cells.get_unchecked_mut(off + 2) = pg;
+                *cells.get_unchecked_mut(off + 3) = pb;
+            }
         }
     }
 
     pub fn render(&mut self, t: f32, cells: &mut [u8]) {
-        let warm = 0.75 - 0.5 * (-t / 60.0).exp();
-        let line = 6.0 + 4.0 * (-t / 70.0).exp();
+        cells.copy_from_slice(&self.static_cells);
+        let warm = 0.75 - 0.5 * fast_exp_neg(t / 60.0);
+        let line = 6.0 + 4.0 * fast_exp_neg(t / 70.0);
         let drift = t * 1.1;
-        let pulse = 1.0 + 0.06 * ((t / 8.0) * core::f32::consts::TAU).sin();
+        let pulse = 1.0 + 0.06 * fast_sin((t / 8.0) * core::f32::consts::TAU);
         for x in 0..W {
             let lx = (x as f32 + 0.5) * INV_S;
-            self.wisp[x] = noise_p((lx + drift * 0.6) * 0.06, 3.7, 0);
+            self.wisp[x] = noise2((lx + drift * 0.6) * 0.06, 3.7);
         }
 
         let lr = 1.0f32;
         let lg = mix(0.6, 0.8, warm);
         let lb = mix(0.55, 0.4, warm);
+        let kg_warm = mix(0.62, 0.74, warm);
+        let rim_g_warm = mix(0.89, 0.95, warm);
+        let rim_b_warm = mix(0.76, 0.88, warm);
+        let m_warm = 0.6 + 0.4 * warm;
+
+        let sx_f = t * 0.8;
+        let drift_19 = drift * 1.9 + 211.0;
 
         for r in 0..SR {
             let y = (r as f32 + 0.5) * INV_S;
             for x in 0..W {
+                if r < M0 && y >= self.tree_top[x] {
+                    continue;
+                }
                 let k = r * W + x;
                 let lx = (x as f32 + 0.5) * INV_S;
                 let gl = self.glow_a[k] * pulse;
@@ -420,7 +615,7 @@ impl AlpineDawn {
                 if z != 0.0 {
                     let sn = self.snow[k];
                     let lit = self.sun[k] * smooth(line, line + 7.0, self.alt[k]);
-                    let amb = (0.55 + 0.45 * self.up[k]) * (0.55 + 0.5 * smooth(4.0, 34.0, self.alt[k]));
+                    let amb = self.m_amb[k];
                     let sl = smooth(0.08, 0.24, lit);
                     let gold = clamp01(0.6 * smooth(0.25, 0.8, lit) + 0.5 * smooth(14.0, 36.0, self.alt[k]));
                     let br = 0.78 + 0.3 * lit;
@@ -433,66 +628,60 @@ impl AlpineDawn {
                     cr = mix(rr, sr, sn);
                     cg = mix(rg, sg, sn);
                     cb = mix(rb, sb, sn);
-                    let wood = smooth(9.0, 4.0, self.alt[k]) * smooth(110.0, 75.0, z);
+                    let wood = self.m_wood[k];
                     cr = mix(cr, 0.07, wood);
                     cg = mix(cg, 0.09, wood);
                     cb = mix(cb, 0.18, wood);
-                    let fog = smooth(16.0, 3.0, self.alt[k]) * smooth(70.0, 150.0, z) * 0.6;
-                    let haze = fog.max(clamp01(1.0 - (-(z - SHORE_Z) / 260.0).exp()) * 0.45);
+                    let haze = self.m_haze[k];
                     cr = mix(cr, self.sky_r[k] + gl, haze);
                     cg = mix(cg, self.sky_g[k] + gl * gg, haze);
                     cb = mix(cb, self.sky_b[k] + gl * (gg - 0.22), haze);
                     if self.rim[k] != 0 && sl > 0.3 {
                         let a = (self.rim[k] as f32) * sl;
                         cr = mix(cr, 1.0, a);
-                        cg = mix(cg, mix(0.89, 0.95, warm), a);
-                        cb = mix(cb, mix(0.76, 0.88, warm), a);
+                        cg = mix(cg, rim_g_warm, a);
+                        cb = mix(cb, rim_b_warm, a);
                     }
                     fl = mix(mix(0.42, 0.3, wood), 0.04, sl);
                 } else {
-                    if y < 34.0 && hash(x as i32, (r * 3 + 11) as i32) > 0.985 {
-                        let tw = 0.6 + 0.4 * (t * (1.5 + hash(x as i32, r as i32) * 3.0) + hash(r as i32, x as i32) * 6.28).sin();
-                        let s = tw * smooth(150.0, 40.0, lx) * smooth(34.0, 6.0, y) * 0.75;
+                    let amp = self.star_amp[k];
+                    if amp > 0.0 {
+                        let tw = 0.6 + 0.4 * fast_sin(t * self.star_freq[k] + self.star_phase[k]);
+                        let s = tw * amp;
                         cr = cr.max(s * 0.9);
                         cg = cg.max(s * 0.92);
                         cb = cb.max(s);
                     }
                     if r < CR {
-                        let sx = lx + t * 0.8;
+                        let sx = lx + sx_f;
                         let ix = (sx.floor() as isize).rem_euclid(CW as isize) as usize;
                         let fx = sx - sx.floor();
                         let c0 = self.cloud[r * CW + ix];
                         let c1 = self.cloud[r * CW + (ix + 1) % CW];
-                        let c = (c0 + (c1 - c0) * fx) * (0.35 + 0.65 * smooth(40.0, 150.0, lx));
+                        let c = (c0 + (c1 - c0) * fx) * self.cloud_x_w[x];
                         if c > 0.01 {
-                            let dx = lx - SUN_X;
-                            let dy = (y - SUN_Y) * 1.6;
-                            let g = (-(dx * dx + dy * dy).sqrt() / 55.0).exp();
-                            let b = clamp01(0.25 + 0.9 * g);
+                            let b = self.cloud_b[k];
                             let kr = mix(0.32, 1.0, b);
-                            let kg = mix(0.24, mix(0.62, 0.74, warm), b);
+                            let kg = mix(0.24, kg_warm, b);
                             let kb = mix(0.4, 0.5, b);
                             cr = mix(cr, kr, c * 0.75);
                             cg = mix(cg, kg, c * 0.75);
                             cb = mix(cb, kb, c * 0.75);
                         }
                     }
-                    let dx = lx - SUN_X;
-                    let dy = y - SUN_Y;
-                    let ds = (dx * dx + dy * dy).sqrt();
-                    if ds < 4.5 {
-                        let a = smooth(4.5, 3.3, ds);
+                    let a = self.sun_a[k];
+                    if a > 0.0 {
                         cr = mix(cr, 1.0, a);
                         cg = mix(cg, 0.96, a);
                         cb = mix(cb, 0.86, a);
                     }
                 }
-                let e = smooth(20.0, 170.0, lx) * (0.6 + 0.4 * warm);
-                let near = (-(lx - SUN_X).abs() / 22.0).exp() * 0.3;
-                let mr = mix(0.48, 0.9, e) + near;
-                let mg = mix(0.46, 0.7, e) + near * 0.75;
-                let mb = mix(0.7, 0.7, e) + near * 0.5;
                 if r >= M0 {
+                    let e = self.mist_e[x] * m_warm;
+                    let near = self.mist_near[x];
+                    let mr = mix(0.48, 0.9, e) + near;
+                    let mg = mix(0.46, 0.7, e) + near * 0.75;
+                    let mb = mix(0.7, 0.7, e) + near * 0.5;
                     let mx = ((lx + drift).floor() as isize).rem_euclid(MW as isize) as usize;
                     let m = self.mist[(r - M0) * MW + mx];
                     let edge = 5.0 * (m - 0.5) + 4.0 * (self.wisp[x] - 0.5);
@@ -504,129 +693,77 @@ impl AlpineDawn {
                     if a > 0.05 {
                         fl = fl.max(0.2);
                     }
-                }
-                if y >= self.tree_top[x] {
-                    let s = 0.4 + 0.6 * hash((x * 7) as i32, (r * 3) as i32);
-                    cr = 0.04 + 0.03 * s;
-                    cg = 0.06 + 0.04 * s;
-                    cb = 0.1 + 0.05 * s;
-                    fl = 0.0;
-                    if r >= M0 {
-                        let mx = ((lx * 0.7 + drift * 1.9 + 211.0).floor() as isize).rem_euclid(MW as isize) as usize;
-                        let m = self.mist[(r - M0) * MW + mx];
-                        let a = smooth(0.45, 0.72, m) * smooth(self.tree_top[x] + 1.0, 62.0, y) * 0.6;
-                        cr = mix(cr, mr, a);
-                        cg = mix(cg, mg, a);
-                        cb = mix(cb, mb, a);
+                    if y >= self.tree_top[x] {
+                        let s = 0.4 + 0.6 * hash((x * 7) as i32, (r * 3) as i32);
+                        cr = 0.04 + 0.03 * s;
+                        cg = 0.06 + 0.04 * s;
+                        cb = 0.1 + 0.05 * s;
+                        fl = 0.0;
+                        let mx2 = ((lx * 0.7 + drift_19).floor() as isize).rem_euclid(MW as isize) as usize;
+                        let m2 = self.mist[(r - M0) * MW + mx2];
+                        let a2 = smooth(0.45, 0.72, m2) * smooth(self.tree_top[x] + 1.0, 62.0, y) * 0.6;
+                        cr = mix(cr, mr, a2);
+                        cg = mix(cg, mg, a2);
+                        cb = mix(cb, mb, a2);
                     }
                 }
                 self.ar[k] = cr;
                 self.ag[k] = cg;
                 self.ab[k] = cb;
-                self.fr[k] = cr;
-                self.fg_buf[k] = cg;
-                self.fb[k] = cb;
-                self.floor[k] = fl;
-                self.fade[k] = 1.0;
+                if self.is_static[k] == 0 {
+                    Self::write_cell(&self.lut, cells, k, r, x, cr, cg, cb, fl, 1.0);
+                }
             }
         }
 
-        for r in SHORE..H {
+        let w1_t = t * 0.06;
+        let w1_yt = t * 0.35;
+        let w2_xt = t * 0.1;
+        let w2_yt = t * 0.7;
+        let w3_xt = t * 0.04;
+        let w3_yt = t * 0.45;
+        let glint_warm = 0.5 + 0.5 * warm;
+
+        for r in (SHORE + 1)..H {
             let y = (r as f32 + 0.5) * INV_S;
             let d = (y - 62.0) / 38.0;
+            let refl = self.water_refl[r];
+            let fade = self.water_fade[r];
+            let w1_y = y * 0.5 - w1_yt;
+            let w2_y = y * 1.1 - w2_yt;
+            let w3_y = y * 1.9 - w3_yt;
+            let sway_k = 0.4 + 1.4 * d;
+            let sr_k = 0.6 * d * SCALE;
+            let lift_k = 0.4 + 0.5 * d;
             for x in 0..W {
                 let k = r * W + x;
+                if self.is_static[k] != 0 {
+                    continue;
+                }
+                let lk = (r - SHORE) * W + x;
                 let lx = (x as f32 + 0.5) * INV_S;
-                let w1 = noise_p(lx * 0.045 + t * 0.06, y * 0.5 - t * 0.35, 0);
-                let w2 = noise_p(lx * 0.12 - t * 0.1, y * 1.1 - t * 0.7, 0);
-                let sway = (w1 - 0.5) * (0.4 + 1.4 * d) + (w2 - 0.5) * 0.5;
+                let w1 = noise2(lx * 0.045 + w1_t, w1_y);
+                let w2 = noise2(lx * 0.12 - w2_xt, w2_y);
+                let sway = (w1 - 0.5) * sway_k + (w2 - 0.5) * 0.5;
                 let sx = ((x as f32 + sway * SCALE).round() as isize).clamp(0, (W - 1) as isize) as usize;
-                let sr_idx = ((self.src[(r - SHORE) * W + x] + (w2 - 0.5) * 0.6 * d * SCALE).round() as isize)
+                let sr_idx = ((self.src[lk] + (w2 - 0.5) * sr_k).round() as isize)
                     .clamp(0, (SR - 1) as isize) as usize;
                 let sk = sr_idx * W + sx;
-                let refl = 0.68 - 0.32 * d;
-                let w3 = noise_p(lx * 0.03 + t * 0.04, y * 1.9 - t * 0.45, 0);
-                let lift = 1.0 + (w3 - 0.5) * (0.4 + 0.5 * d);
+                let w3 = noise2(lx * 0.03 + w3_xt, w3_y);
+                let lift = 1.0 + (w3 - 0.5) * lift_k;
                 let ar = self.ar[sk];
                 let ag = self.ag[sk];
                 let ab = self.ab[sk];
-                let grey = (ar + ag + ab) / 3.0;
-                let deep = (self.hz[k] - 0.5) * 0.1 * d;
+                let grey = (ar + ag + ab) * (1.0 / 3.0);
+                let deep = self.water_deep[lk];
                 let mut cr = 0.02 + deep + mix(grey, ar, 0.75) * refl * lift;
                 let mut cg = 0.035 + deep + mix(grey, ag, 0.75) * refl * lift;
                 let mut cb = 0.07 + deep * 1.6 + mix(grey, ab, 0.75) * refl * lift;
-                let road_w = 1.5 + (y - 62.0) * 0.45;
-                let road_q = (lx - SUN_X) / road_w;
-                let road = (-road_q * road_q).exp();
-                let glint = smooth(0.55, 0.85, w2) * road * (0.5 + 0.5 * warm);
+                let glint = smooth(0.55, 0.85, w2) * self.water_road[lk] * glint_warm;
                 cr += glint;
                 cg += glint * 0.8;
                 cb += glint * 0.6;
-                self.fr[k] = cr;
-                self.fg_buf[k] = cg;
-                self.fb[k] = cb;
-                self.floor[k] = 0.26;
-                self.fade[k] = smooth(102.0, 78.0, y);
-                if r == SHORE {
-                    self.fr[k] = 0.06;
-                    self.fg_buf[k] = 0.12;
-                    self.fb[k] = 0.14;
-                    self.floor[k] = 0.0;
-                }
-            }
-        }
-
-        for k in 0..N {
-            if self.fg[k] == 0 {
-                continue;
-            }
-            let s = self.fg_shade[k];
-            self.fr[k] = 0.02 + 0.05 * s;
-            self.fg_buf[k] = 0.04 + 0.06 * s;
-            self.fb[k] = 0.05 + 0.06 * s;
-            self.floor[k] = 0.0;
-            let e = self.fg_rim[k];
-            if e > 0.0 && (s - 1.0).abs() < 1e-4 {
-                self.fr[k] = mix(self.fr[k], 0.62, e);
-                self.fg_buf[k] = mix(self.fg_buf[k], 0.4, e);
-                self.fb[k] = mix(self.fb[k], 0.38, e);
-                self.floor[k] = 0.12 * e;
-            } else if e > 0.0 && (s - 0.5).abs() < 1e-4 {
-                self.fr[k] = mix(self.fr[k], 0.2, e);
-                self.fg_buf[k] = mix(self.fg_buf[k], 0.22, e);
-                self.fb[k] = mix(self.fb[k], 0.36, e);
-                self.floor[k] = 0.22 * e;
-            }
-            self.fade[k] = 1.0;
-        }
-
-        for r in 0..H {
-            for x in 0..W {
-                let k = r * W + x;
-                let cr = self.fr[k];
-                let cg = self.fg_buf[k];
-                let cbl = self.fb[k];
-                let fl = self.floor[k];
-                let peak = cr.max(cg).max(cbl).max(1e-4);
-                let level = clamp01(fl + (1.0 - fl) * peak.powf(1.1)) * self.fade[k];
-                let step = ((level * 3.0 + crate::common::BAYER[(r & 3) * 4 + (x & 3)]).round() as i32)
-                    .clamp(0, 3) as usize;
-                let off = k * 4;
-                if step == 0 {
-                    cells[off] = 255;
-                    cells[off + 1] = 0;
-                    cells[off + 2] = 0;
-                    cells[off + 3] = 0;
-                } else {
-                    let want = ((level + 0.06) / crate::common::COVER[step]).min(1.0);
-                    let s = ((0.3 + 0.7 * want) * mix(0.5, 1.0, smooth(0.08, 0.5, peak))) / peak;
-                    let idx = self.lut.nearest(clamp01(cr * s), clamp01(cg * s), clamp01(cbl * s)) as usize;
-                    let [pr, pg, pb] = PALETTE[idx];
-                    cells[off] = (step - 1) as u8;
-                    cells[off + 1] = pr;
-                    cells[off + 2] = pg;
-                    cells[off + 3] = pb;
-                }
+                Self::write_cell(&self.lut, cells, k, r, x, cr, cg, cb, 0.26, fade);
             }
         }
     }

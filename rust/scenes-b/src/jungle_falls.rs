@@ -1,5 +1,6 @@
 use crate::common::{
-    clamp01, fbm_p, hash, mix, noise_p, smooth, PaletteLut, BAYER, COVER, H, INV_S, N, SCALE, W,
+    clamp01, fast_exp, fast_pow085, fast_sin, fbm, fbm_p, hash, mix, noise, noise_p, smooth,
+    write_halftone_cell_peak, PaletteLut, BAYER, H, INV_S, N, SCALE, W,
 };
 
 const POOL: f32 = 80.0;
@@ -63,6 +64,18 @@ pub struct JungleFalls {
     vines: Vec<(f32, i32, i32, f32)>,
     vine: Vec<u8>,
     shafts: Vec<f32>,
+    sky_r: Vec<f32>,
+    sky_g: Vec<f32>,
+    sky_b: Vec<f32>,
+    wat_near: Vec<f32>,
+    wat_d: Vec<f32>,
+    wat_refl: Vec<f32>,
+    wat_boil: Vec<f32>,
+    wat_zone: Vec<f32>,
+    bow_sin: Vec<f32>,
+    bow_r: Vec<f32>,
+    bow_g: Vec<f32>,
+    bow_b: Vec<f32>,
 }
 
 #[inline]
@@ -299,6 +312,68 @@ impl JungleFalls {
             haze[k] = fbm_p(((k % W) as f32 + 0.5) * INV_S * 0.04, ((k / W) as f32 + 0.5) * INV_S * 0.1, 3, 0.0);
         }
 
+        let mut sky_r = vec![0.0f32; N];
+        let mut sky_g = vec![0.0f32; N];
+        let mut sky_b = vec![0.0f32; N];
+        let mut wat_near = vec![0.0f32; N];
+        let mut wat_d = vec![0.0f32; N];
+        let mut wat_refl = vec![0.0f32; N];
+        let mut wat_boil = vec![0.0f32; N];
+        let mut wat_zone = vec![0.0f32; N];
+        let mut bow_sin = vec![0.0f32; N];
+        let mut bow_r = vec![0.0f32; N];
+        let mut bow_g = vec![0.0f32; N];
+        let mut bow_b = vec![0.0f32; N];
+
+        for r in 0..H {
+            let y = (r as f32 + 0.5) * INV_S;
+            for x in 0..W {
+                let k = r * W + x;
+                let px = (x as f32 + 0.5) * INV_S;
+                if mat[k] == SKY {
+                    let v = y / 20.0;
+                    let ds = (px - SUN_X).hypot(y - SUN_Y);
+                    let sun = (-ds / 60.0).exp() * 0.5;
+                    let veil = 0.9 + 0.15 * haze[k];
+                    sky_r[k] = (0.5 + 0.35 * v) * veil + sun;
+                    sky_g[k] = (0.74 + 0.18 * v) * veil + sun * 0.95;
+                    sky_b[k] = (0.9 + 0.06 * v) * veil + sun * 0.7;
+                } else if mat[k] == WATER {
+                    let dx = (px - BASE_X) / 1.6;
+                    let dy = (y - POOL) * 3.2;
+                    let d = (dx * dx + dy * dy).sqrt();
+                    wat_d[k] = d;
+                    wat_near[k] = (-d / 30.0).exp();
+                    let mut rf = 0.0f32;
+                    let mut bl = 0.0f32;
+                    let sm_y = smooth(100.0, POOL + 4.0, y);
+                    let sm_b = smooth(POOL + 6.0, POOL, y);
+                    for &[_, _, _, c1, _, w1] in &FALLS {
+                        let rd = (px - c1) / (w1 * 0.9);
+                        rf += (-rd * rd).exp() * sm_y;
+                        if w1 < 5.0 {
+                            let bd = (px - c1) / 5.0;
+                            bl += (-bd * bd).exp() * sm_b;
+                        }
+                    }
+                    wat_refl[k] = rf;
+                    wat_boil[k] = bl;
+                    let zd = (px - BASE_X) / 25.0;
+                    wat_zone[k] = (-zd * zd).exp() * smooth(POOL + 15.0, POOL, y);
+                }
+                let dr = (px - RAIN_X).hypot(y - RAIN_Y) - RAIN_R;
+                if dr > -6.0 && dr < 6.0 {
+                    let q = ((dr + 6.0) / 12.0) * (BOW.len() - 1) as f32;
+                    let i = (q.floor() as usize).min(BOW.len() - 2);
+                    let f = q - i as f32;
+                    bow_sin[k] = ((dr + 6.0) / 12.0 * std::f32::consts::PI).sin();
+                    bow_r[k] = mix(BOW[i][0], BOW[i + 1][0], f);
+                    bow_g[k] = mix(BOW[i][1], BOW[i + 1][1], f);
+                    bow_b[k] = mix(BOW[i][2], BOW[i + 1][2], f);
+                }
+            }
+        }
+
         Self {
             lut,
             mat,
@@ -313,6 +388,18 @@ impl JungleFalls {
             vines,
             vine: vec![0u8; N],
             shafts: vec![0.0f32; 280],
+            sky_r,
+            sky_g,
+            sky_b,
+            wat_near,
+            wat_d,
+            wat_refl,
+            wat_boil,
+            wat_zone,
+            bow_sin,
+            bow_r,
+            bow_g,
+            bow_b,
         }
     }
 
@@ -340,13 +427,33 @@ impl JungleFalls {
 
         for i in 0..self.shafts.len() {
             let p = i as f32 - 70.0;
-            self.shafts[i] = smooth(0.55, 0.8, noise_p(p * 0.16 + t * 0.04, 3.1 + t * 0.08, 0)) * smooth(-20.0, 50.0, p);
+            self.shafts[i] = smooth(0.55, 0.8, noise(p * 0.16 + t * 0.04, 3.1 + t * 0.08)) * smooth(-20.0, 50.0, p);
         }
+
+        let t6 = (t * 6.0) as i32 * 13;
+        let t17 = t * 1.7;
+        let t45 = t * 4.5;
+        let t05 = t * 0.5;
+        let t20 = t * 2.0;
+        let t13_sin = fast_sin(t * 1.3) * 0.6;
+        let t12 = t * 1.2;
+        let t025 = t * 0.25;
+        let t055 = t * 0.55;
 
         for r in 0..H {
             let y = (r as f32 + 0.5) * INV_S;
+            let row_off = r * W;
+            let bayer_row = (r & 3) * 4;
+            let shaft_y = smooth(100.0, 10.0, y) * 0.75;
+            let y_m_t05 = y * 0.6 - t05;
+            let y_m_t20 = y * 0.8 - t20;
+            let y_m_t12 = y * 0.4 - t12;
+            let y_spray = y * 0.08 + t055;
+            let v_wat = (y - POOL) / (100.0 - POOL);
+            let y62 = -0.62 * y + 70.0;
+
             for x in 0..W {
-                let k = r * W + x;
+                let k = row_off + x;
                 let px = (x as f32 + 0.5) * INV_S;
                 let mut m = self.mat[k];
                 let mut cr = 0.0f32;
@@ -361,13 +468,9 @@ impl JungleFalls {
 
                 match m {
                     SKY => {
-                        let v = y / 20.0;
-                        let ds = (px - SUN_X).hypot(y - SUN_Y);
-                        let sun = (-ds / 60.0).exp() * 0.5;
-                        let veil = 0.9 + 0.15 * self.haze[k];
-                        cr = (0.5 + 0.35 * v) * veil + sun;
-                        cg = (0.74 + 0.18 * v) * veil + sun * 0.95;
-                        cb = (0.9 + 0.06 * v) * veil + sun * 0.7;
+                        cr = self.sky_r[k];
+                        cg = self.sky_g[k];
+                        cb = self.sky_b[k];
                         floor = 0.3;
                     }
                     CANOPY => {
@@ -388,7 +491,7 @@ impl JungleFalls {
                         cr = mix(cr, 0.12 * g + 0.02, mo * 0.8);
                         cg = mix(cg, 0.48 * g + 0.05, mo * 0.8);
                         cb = mix(cb, 0.1 * g + 0.02, mo * 0.8);
-                        if w > 0.3 && hash(x as i32 + ((t * 6.0) as i32) * 13, r as i32) > 0.95 {
+                        if w > 0.3 && hash(x as i32 + t6, r as i32) > 0.95 {
                             cr += 0.5 * w;
                             cg += 0.55 * w;
                             cb += 0.55 * w;
@@ -399,8 +502,8 @@ impl JungleFalls {
                         let u = self.fall_u[k];
                         let v = self.fall_v[k];
                         let speed = 8.0 + 1.4 * v;
-                        let s1 = noise_p(px * 0.65, (y - t * speed) * 0.09, 0);
-                        let s2 = noise_p(px * 1.4 + 31.0, (y - t * speed * 1.3) * 0.2, 0);
+                        let s1 = noise(px * 0.65, (y - t * speed) * 0.09);
+                        let s2 = noise(px * 1.4 + 31.0, (y - t * speed * 1.3) * 0.2);
                         let s = 0.6 * s1 + 0.4 * s2;
                         let lip = smooth(4.0, 0.0, v);
                         let edge_k = smooth(1.0, 0.55, u.abs());
@@ -419,39 +522,27 @@ impl JungleFalls {
                         air = 0.5;
                     }
                     WATER => {
-                        let v = (y - POOL) / (100.0 - POOL);
-                        let dx = (px - BASE_X) / 1.6;
-                        let dy = (y - POOL) * 3.2;
-                        let d = (dx * dx + dy * dy).sqrt();
-                        let near = (-d / 30.0).exp();
-                        cr = 0.05 + 0.2 * near - 0.03 * v;
-                        cg = 0.45 + 0.3 * near - 0.15 * v;
-                        cb = 0.48 + 0.28 * near - 0.14 * v;
+                        let d = self.wat_d[k];
+                        let near = self.wat_near[k];
+                        cr = 0.05 + 0.2 * near - 0.03 * v_wat;
+                        cg = 0.45 + 0.3 * near - 0.15 * v_wat;
+                        cb = 0.48 + 0.28 * near - 0.14 * v_wat;
 
-                        let rip = (d * 0.42 - t * 4.5).sin() * 0.5 + 0.5;
-                        let brk = noise_p(px * 0.12, y * 0.6 - t * 0.5, 0);
+                        let rip = fast_sin(d * 0.42 - t45) * 0.5 + 0.5;
+                        let brk = noise(px * 0.12, y_m_t05);
                         let crest = smooth(0.7, 0.95, rip) * smooth(0.35, 0.7, brk) * (0.5 + 0.5 * near);
                         cr += 0.55 * crest;
                         cg += 0.5 * crest;
                         cb += 0.45 * crest;
 
-                        let wob = smooth(0.4, 0.9, noise_p(px * 0.5, y * 0.8 - t * 2.0, 0));
-                        let mut boil = 0.0f32;
-                        for &[_, _, _, c1, _, w1] in &FALLS {
-                            let rd = (px - c1) / (w1 * 0.9);
-                            let refl = (-rd * rd).exp() * wob * smooth(100.0, POOL + 4.0, y);
-                            cr += 0.25 * refl;
-                            cg += 0.28 * refl;
-                            cb += 0.28 * refl;
-                            if w1 < 5.0 {
-                                let bd = (px - c1) / 5.0;
-                                boil += (-bd * bd).exp() * smooth(POOL + 6.0, POOL, y);
-                            }
-                        }
-                        let zd = (px - BASE_X) / 25.0;
-                        let zone = (-zd * zd).exp() * smooth(POOL + 15.0, POOL, y);
-                        let ch = fbm_p(px * 0.16 + (t * 1.3).sin() * 0.6, y * 0.4 - t * 1.2, 2, 0.0);
-                        let foam = clamp01(smooth(0.4, 0.6, ch) * zone * 1.7 + smooth(0.78, 0.92, brk) * near * 0.7 + boil * ch);
+                        let wob = smooth(0.4, 0.9, noise(px * 0.5, y_m_t20));
+                        let refl = self.wat_refl[k] * wob;
+                        cr += 0.25 * refl;
+                        cg += 0.28 * refl;
+                        cb += 0.28 * refl;
+
+                        let ch = fbm(px * 0.16 + t13_sin, y_m_t12, 2);
+                        let foam = clamp01(smooth(0.4, 0.6, ch) * self.wat_zone[k] * 1.7 + smooth(0.78, 0.92, brk) * near * 0.7 + self.wat_boil[k] * ch);
                         cr = mix(cr, 0.96, foam);
                         cg = mix(cg, 0.99, foam);
                         cb = mix(cb, 1.0, foam);
@@ -460,7 +551,7 @@ impl JungleFalls {
                     LEAF => {
                         let lay = self.depth[k];
                         let flick = if lay == 2 {
-                            0.1 * (t * 1.7 + hash((x >> 2) as i32, (r >> 2) as i32) * 6.28).sin()
+                            0.1 * fast_sin(t17 + hash((x >> 2) as i32, (r >> 2) as i32) * 6.28)
                         } else {
                             0.0
                         };
@@ -510,48 +601,48 @@ impl JungleFalls {
 
                 let e = self.spray[k] * air;
                 if e > 0.02 {
-                    let dn = fbm_p(px * 0.05 - t * 0.25, y * 0.08 + t * 0.55, 2, 0.0);
+                    let dn = fbm(px * 0.05 - t025, y_spray, 2);
                     let mist = clamp01(e * (smooth(0.3, 0.7, dn) * 1.1 + 0.15));
                     cr = mix(cr, 0.9, mist * 0.85);
                     cg = mix(cg, 0.96, mist * 0.85);
                     cb = mix(cb, 0.97, mist * 0.85);
 
-                    let dr = (px - RAIN_X).hypot(y - RAIN_Y) - RAIN_R;
-                    if dr > -6.0 && dr < 6.0 {
-                        let q = ((dr + 6.0) / 12.0) * (BOW.len() - 1) as f32;
-                        let i = (q.floor() as usize).min(BOW.len() - 2);
-                        let f = q - i as f32;
-                        let a = (((dr + 6.0) / 12.0 * std::f32::consts::PI).sin() * (0.35 + mist * 1.6 + e * 0.6)).min(0.85);
-                        cr = mix(cr, mix(BOW[i][0], BOW[i + 1][0], f), a);
-                        cg = mix(cg, mix(BOW[i][1], BOW[i + 1][1], f), a);
-                        cb = mix(cb, mix(BOW[i][2], BOW[i + 1][2], f), a);
+                    let bs = self.bow_sin[k];
+                    if bs > 0.0 {
+                        let a = (bs * (0.35 + mist * 1.6 + e * 0.6)).min(0.85);
+                        cr = mix(cr, self.bow_r[k], a);
+                        cg = mix(cg, self.bow_g[k], a);
+                        cb = mix(cb, self.bow_b[k], a);
                     }
                 }
 
-                let si = ((px - 0.62 * y + 70.0) as i32).clamp(0, 279) as usize;
-                let sh = self.shafts[si] * smooth(100.0, 10.0, y) * air * 0.75;
-                cr = mix(cr, 1.0, sh * 0.9);
-                cg = mix(cg, 0.94, sh * 0.85);
-                cb = mix(cb, 0.7, sh * 0.7);
+                let si = ((px + y62) as i32).clamp(0, 279) as usize;
+                let sh = self.shafts[si] * shaft_y * air;
+                if sh > 0.0 {
+                    cr = mix(cr, 1.0, sh * 0.9);
+                    cg = mix(cg, 0.94, sh * 0.85);
+                    cb = mix(cb, 0.7, sh * 0.7);
+                }
 
                 let peak = cr.max(cg).max(cb).max(1e-4);
-                let level = clamp01(floor + (1.0 - floor) * peak.powf(0.85) * 0.95);
-                let step = (level * 3.0 + BAYER[(r & 3) * 4 + (x & 3)]).round().clamp(0.0, 3.0) as usize;
+                let level = clamp01(floor + (1.0 - floor) * fast_pow085(peak) * 0.95);
+                let dither = BAYER[bayer_row + (x & 3)];
+                let step = (level * 3.0 + dither).round().clamp(0.0, 3.0) as usize;
                 let off = k * 4;
                 if step == 0 {
-                    cells[off] = 255;
-                    cells[off + 1] = 0;
-                    cells[off + 2] = 0;
-                    cells[off + 3] = 0;
+                    unsafe {
+                        core::ptr::write_unaligned(cells.as_mut_ptr().add(off) as *mut u32, 255u32);
+                    }
                 } else {
-                    let want = ((level + 0.06) / COVER[step]).min(1.0);
+                    let want = ((level + 0.06) / crate::common::COVER[step]).min(1.0);
                     let s = ((0.3 + 0.7 * want) / peak).min(2.2);
-                    let idx = self.lut.nearest(clamp01(cr * s), clamp01(cg * s), clamp01(cb * s)) as usize;
-                    let col = PALETTE[idx];
-                    cells[off] = (step - 1) as u8;
-                    cells[off + 1] = col[0];
-                    cells[off + 2] = col[1];
-                    cells[off + 3] = col[2];
+                    let rgba = self.lut.nearest_rgba(cr * s, cg * s, cb * s);
+                    unsafe {
+                        core::ptr::write_unaligned(
+                            cells.as_mut_ptr().add(off) as *mut u32,
+                            rgba | ((step - 1) as u32),
+                        );
+                    }
                 }
             }
         }

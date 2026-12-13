@@ -1127,6 +1127,7 @@ let wasmIsRunning = false;
 let wasmLastDraw = -1e9;
 let wasmRenderFn = null;
 let wasmFps = FPS;
+let wasmFrameInterval = 1000 / FPS - 2;
 let wasmResizeFn = null;
 
 function shouldRun() {
@@ -1142,7 +1143,7 @@ function wasmTick(now) {
     stopWasmLoop();
     return;
   }
-  if (now - wasmLastDraw >= 1000 / wasmFps - 2) {
+  if (now - wasmLastDraw >= wasmFrameInterval) {
     wasmLastDraw = now;
     wasmRenderFn((now - t0) / 1000);
   }
@@ -1582,12 +1583,20 @@ function initThemeSwitcher() {
         });
 
         wasmFps = Math.max(1, fps);
+        wasmFrameInterval = 1000 / wasmFps - 2;
+        let cachedBuf = exp.memory.buffer;
+        let cachedPtr = exp.get_cell_ptr();
+        let cachedByteLen = cols * rows * 4;
+        let cachedCells = new Uint8Array(cachedBuf, cachedPtr, cachedByteLen);
         wasmRenderFn = (tSec) => {
           exp.render(tSec);
-          const ptr = exp.get_cell_ptr();
-          const byteLen = cols * rows * 4;
-          const cells = new Uint8Array(exp.memory.buffer, ptr, byteLen);
-          renderer.renderCellBuffer(cells, tSec);
+          if (exp.memory.buffer !== cachedBuf) {
+            cachedBuf = exp.memory.buffer;
+            cachedPtr = exp.get_cell_ptr();
+            cachedByteLen = cols * rows * 4;
+            cachedCells = new Uint8Array(cachedBuf, cachedPtr, cachedByteLen);
+          }
+          renderer.renderCellBuffer(cachedCells, tSec);
         };
         wasmResizeFn = (newCols, newRows) => {
           const hiCols = Math.round((newCols || 0) * 1.5);
@@ -1596,7 +1605,11 @@ function initThemeSwitcher() {
             cols = hiCols;
             rows = hiRows;
             exp.init(cols, rows);
-            const g = new Uint32Array(exp.memory.buffer, exp.get_glyphs_ptr(), exp.get_glyphs_len()).slice();
+            cachedBuf = exp.memory.buffer;
+            cachedPtr = exp.get_cell_ptr();
+            cachedByteLen = cols * rows * 4;
+            cachedCells = new Uint8Array(cachedBuf, cachedPtr, cachedByteLen);
+            const g = new Uint32Array(cachedBuf, exp.get_glyphs_ptr(), exp.get_glyphs_len()).slice();
             renderer.setWallpaper({
               cols,
               rows,

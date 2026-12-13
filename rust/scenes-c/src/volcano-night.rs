@@ -1,6 +1,6 @@
 use crate::common::{
-    clamp01, fbm, fbm_wrap, hash, mix, noise, smooth, write_halftone, PaletteLut, H, INV_S, N, PI,
-    SCALE, W,
+    clamp01, fast_exp, fast_sin, fbm, fbm_wrap, hash, mix, noise, smooth, write_halftone_fast,
+    PaletteLut, PowLut, H, INV_S, N, PI, SCALE, W,
 };
 
 const LOG_H: f32 = 100.0;
@@ -84,6 +84,7 @@ struct Spark {
 
 pub struct VolcanoNight {
     lut: PaletteLut,
+    pow_lut: PowLut,
     mat: Vec<u8>,
     rock: Vec<f32>,
     crack: Vec<f32>,
@@ -107,6 +108,12 @@ pub struct VolcanoNight {
     add_g: Vec<f32>,
     add_b: Vec<f32>,
     bolt_cells: [i32; 128],
+    sr: Vec<f32>,
+    sg: Vec<f32>,
+    sb: Vec<f32>,
+    sky_glow: Vec<f32>,
+    vg_arr: Vec<f32>,
+    stars: Vec<(usize, f32, f32, f32)>,
 }
 
 impl VolcanoNight {
@@ -273,8 +280,61 @@ impl VolcanoNight {
             }
         }
 
+        let lut = PaletteLut::new(&PALETTE);
+        let pow_lut = PowLut::new(0.85, 0.95);
+        let mut sr = vec![0.0f32; N];
+        let mut sg = vec![0.0f32; N];
+        let mut sb = vec![0.0f32; N];
+        let mut sky_glow = vec![0.0f32; N];
+        let mut vg_arr = vec![0.0f32; N];
+        let mut stars = Vec::new();
+        for r in 0..H {
+            let y = (r as f32 + 0.5) * INV_S;
+            let v = y / PLAIN;
+            let gy = (y - RIM - 12.0) / 38.0;
+            let warm = smooth(0.0, RIM + 20.0, y);
+            let v6 = v.powi(6);
+            for x in 0..W {
+                let px_cell = (x as f32 + 0.5) * INV_S;
+                let k = r * W + x;
+                let dcx = px_cell - CX;
+                let dcy = (y - RIM + 1.0) * 1.4;
+                let dc = (dcx * dcx + dcy * dcy).sqrt();
+                let vg = (-dc / 1.4).exp() * 1.3 + (-dc / 5.0).exp() * 0.2;
+                vg_arr[k] = vg;
+                let m = mat[k];
+                if m == SKY {
+                    let veil = 0.85 + 0.3 * haze[k];
+                    let gx = dcx / 66.0;
+                    let glow = 0.5 * (-(gx * gx + gy * gy) * 2.2).exp() + 0.16 * (-dc / 14.0).exp() + 0.2 * v6;
+                    sky_glow[k] = glow;
+                    sr[k] = (0.005 + glow) * veil;
+                    sg[k] = (0.005 + glow * (0.1 + 0.22 * warm)) * veil;
+                    sb[k] = (0.012 + glow * 0.05) * veil;
+                    if hash(x as i32, r as i32 * 3 + 11) > 0.982 {
+                        let freq = 1.5 + hash(x as i32, r as i32) * 3.0;
+                        let phase = hash(r as i32, x as i32) * 6.28;
+                        let falloff = smooth(0.25, 0.04, glow) * smooth(PLAIN - 4.0, 20.0, y);
+                        if falloff > 0.0 {
+                            stars.push((k, freq, phase, falloff));
+                        }
+                    }
+                } else if m == ROCK {
+                    let s = rock[k];
+                    let rg = riv_glow[k];
+                    let up = (-dc / 6.0).exp() * 0.9 + (-dc / 22.0).exp() * 0.06;
+                    let brow = smooth(top_at[x] + 1.4, top_at[x], y) * 0.55 * (-dc / 90.0).exp();
+                    let lit = (rg * 0.22 + rg * rg * 0.3 + up + brow) * (0.4 + 0.9 * s);
+                    sr[k] = 0.012 + 0.04 * s + lit * 0.9;
+                    sg[k] = 0.01 + 0.024 * s + lit * 0.22;
+                    sb[k] = 0.012 + 0.024 * s + lit * 0.05;
+                }
+            }
+        }
+
         Self {
-            lut: PaletteLut::new(&PALETTE),
+            lut,
+            pow_lut,
             mat,
             rock,
             crack,
@@ -298,6 +358,12 @@ impl VolcanoNight {
             add_g: vec![0.0f32; N],
             add_b: vec![0.0f32; N],
             bolt_cells: [0; 128],
+            sr,
+            sg,
+            sb,
+            sky_glow,
+            vg_arr,
+            stars,
         }
     }
 
@@ -334,7 +400,7 @@ impl VolcanoNight {
         self.add_g.fill(0.0);
         self.add_b.fill(0.0);
 
-        let surge = 0.65 + 0.35 * (t * 1.3).sin() * (t * 0.47 + 1.0).sin();
+        let surge = 0.65 + 0.35 * fast_sin(t * 1.3) * fast_sin(t * 0.47 + 1.0);
         for i in 0..self.sp.len() {
             let s_vx = self.sp[i].vx;
             let s_vy = self.sp[i].vy;
@@ -449,56 +515,54 @@ impl VolcanoNight {
         let rise = t * 3.2;
         for r in 0..H {
             let y = (r as f32 + 0.5) * INV_S;
+            let in_plume_y = y < RIM + 1.0;
+            let (px_p, pw_p, up_p, heat_p, young_p, fire_y_p, fire_g_p, sm_y_p) = if in_plume_y {
+                let up = RIM - y;
+                let heat = fast_exp(-up * 0.1) * 0.6 + 0.16 * fast_exp(-up * (1.0 / 30.0));
+                let young = 0.3 + 0.7 * smooth(RIM - 4.0, RIM - 20.0, y);
+                let fire_y = 0.45 + 0.55 * smooth(RIM - 2.0, RIM - 12.0, y);
+                let fire_g = 0.18 + 0.25 * fast_exp(-up * (1.0 / 6.0));
+                let pw = plume_w(y) * (1.0 + 0.13 * fast_sin((y + rise) * 0.42) + 0.07 * fast_sin((y + rise) * 0.9 + 2.0));
+                (plume_x(y), pw, up, heat, young, fire_y, fire_g, smooth(-1.0, 3.0, y))
+            } else {
+                (0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            };
+            let inv_pw = 1.0 / pw_p;
+            let row_w = r * W;
+
             for x in 0..W {
                 let px_cell = (x as f32 + 0.5) * INV_S;
-                let k = r * W + x;
+                let k = row_w + x;
                 let m = self.mat[k];
-                let mut cr = 0.0f32;
-                let mut cg = 0.0f32;
-                let mut cb = 0.0f32;
-                let dcx = px_cell - CX;
-                let dcy = (y - RIM + 1.0) * 1.4;
-                let dc = (dcx * dcx + dcy * dcy).sqrt();
+                let mut cr;
+                let mut cg;
+                let mut cb;
 
                 if m == SKY {
-                    let v = y / PLAIN;
-                    let veil = 0.85 + 0.3 * self.haze[k];
-                    let gx = dcx / 66.0;
-                    let gy = (y - RIM - 12.0) / 38.0;
-                    let glow = 0.5 * (-(gx * gx + gy * gy) * 2.2).exp()
-                        + 0.16 * (-dc / 14.0).exp()
-                        + 0.2 * v.powi(6);
-                    let warm = smooth(0.0, RIM + 20.0, y);
-                    cr = (0.005 + glow) * veil;
-                    cg = (0.005 + glow * (0.1 + 0.22 * warm)) * veil;
-                    cb = (0.012 + glow * 0.05) * veil;
-
+                    cr = self.sr[k];
+                    cg = self.sg[k];
+                    cb = self.sb[k];
                     let mut c = 0.0f32;
-                    if y < RIM + 1.0 {
-                        let px = plume_x(y);
-                        let pw = plume_w(y) * (1.0 + 0.13 * ((y + rise) * 0.42).sin() + 0.07 * ((y + rise) * 0.9 + 2.0).sin());
-                        let e = 1.0 - (px_cell - px).abs() / pw;
+                    if in_plume_y {
+                        let e = 1.0 - (px_cell - px_p).abs() * inv_pw;
                         if e > -0.5 {
                             let a = Self::sample(&self.tex_a, px_cell, y + rise);
                             let b = Self::sample(&self.tex_b, px_cell - t * 1.5, y + rise * 1.6);
                             let d = 0.65 * a + 0.35 * b;
-                            c = smooth(0.0, 0.2, e + (a - 0.5) * 2.5 + (b - 0.5) * 0.7) * smooth(-1.0, 3.0, y);
+                            c = smooth(0.0, 0.2, e + (a - 0.5) * 2.5 + (b - 0.5) * 0.7) * sm_y_p;
                             if c > 0.01 {
                                 let below = 0.65 * Self::sample(&self.tex_a, px_cell, y + 3.5 + rise)
                                     + 0.35 * Self::sample(&self.tex_b, px_cell - t * 1.5, y + 3.5 + rise * 1.6);
                                 let lb = clamp01(0.45 + (d - below) * 13.0);
-                                let up = RIM - y;
-                                let heat = (-up / 10.0).exp() * 0.6 + 0.16 * (-up / 30.0).exp();
-                                let young = 0.3 + 0.7 * smooth(RIM - 4.0, RIM - 20.0, y);
                                 let l2 = lb * lb;
-                                let body = (0.15 + 0.5 * l2) * (0.7 + 0.3 * clamp01(e * 2.0)) * young;
-                                let fire = heat * (0.2 + 1.1 * l2) * (0.45 + 0.55 * smooth(RIM - 2.0, RIM - 12.0, y));
+                                let body = (0.15 + 0.5 * l2) * (0.7 + 0.3 * clamp01(e * 2.0)) * young_p;
+                                let fire = heat_p * (0.2 + 1.1 * l2) * fire_y_p;
                                 let mut pr = body + fire * 0.95;
-                                let mut pg = body * 0.86 + fire * (0.18 + 0.25 * (-up / 6.0).exp());
+                                let mut pg = body * 0.86 + fire * fire_g_p;
                                 let mut pb = body * 0.8 + fire * 0.05;
                                 if bolt > 0.0 {
                                     let dl = (px_cell - bx).hypot((y - by) * 0.8);
-                                    let l_val = bolt * ((-dl / 5.0).exp() * 0.6 + (-dl / 16.0).exp() * 0.22) * (0.3 + 0.9 * lb);
+                                    let l_val = bolt * (fast_exp(-dl * 0.2) * 0.6 + fast_exp(-dl * 0.0625) * 0.22) * (0.3 + 0.9 * lb);
                                     pr += 0.7 * l_val;
                                     pg += 0.66 * l_val;
                                     pb += 0.95 * l_val;
@@ -511,24 +575,17 @@ impl VolcanoNight {
                         }
                     }
                     if c < 0.05 && hash(x as i32, r as i32 * 3 + 11) > 0.982 {
-                        let tw = 0.6 + 0.4 * (t * (1.5 + hash(x as i32, r as i32) * 3.0) + hash(r as i32, x as i32) * 6.28).sin();
-                        let s = (0.35 + 0.5 * tw) * smooth(0.25, 0.04, glow) * smooth(PLAIN - 4.0, 20.0, y);
+                        let tw = 0.6 + 0.4 * fast_sin(t * (1.5 + hash(x as i32, r as i32) * 3.0) + hash(r as i32, x as i32) * 6.28);
+                        let s = (0.35 + 0.5 * tw) * smooth(0.25, 0.04, self.sky_glow[k]) * smooth(PLAIN - 4.0, 20.0, y);
                         cr = cr.max(s * 0.85);
                         cg = cg.max(s * 0.87);
                         cb = cb.max(s);
                     }
+                    let _ = up_p;
                 } else if m == ROCK {
-                    let s = self.rock[k];
-                    cr = 0.012 + 0.04 * s;
-                    cg = 0.01 + 0.024 * s;
-                    cb = 0.012 + 0.024 * s;
-                    let rg = self.riv_glow[k];
-                    let up = (-dc / 6.0).exp() * 0.9 + (-dc / 22.0).exp() * 0.06;
-                    let brow = smooth(self.top_at[x] + 1.4, self.top_at[x], y) * 0.55 * (-dc / 90.0).exp();
-                    let lit = (rg * 0.22 + rg * rg * 0.3 + up + brow) * (0.4 + 0.9 * s);
-                    cr += lit * 0.9;
-                    cg += lit * 0.22;
-                    cb += lit * 0.05;
+                    cr = self.sr[k];
+                    cg = self.sg[k];
+                    cb = self.sb[k];
                     let id = self.riv_id[k];
                     if id != 255 {
                         let a = self.riv_a[k];
@@ -539,9 +596,10 @@ impl VolcanoNight {
                             (1.0 - 0.75 * a * a) * (1.0 - 0.5 * kk)
                                 + 0.2 * (noise(sv * 0.9 - t * 4.5, a * 2.0 + id_f * 9.0) - 0.5),
                         );
+                        let h2 = heat * heat;
                         let mut lr = 0.75 + 0.3 * heat;
-                        let mut lg = 0.12 + 0.75 * heat * heat;
-                        let mut lb = 0.02 + 0.35 * heat.powi(4);
+                        let mut lg = 0.12 + 0.75 * h2;
+                        let mut lb = 0.02 + 0.35 * h2 * h2;
                         let pn = noise(sv * 0.32 - t * 0.95, a * 1.3 + id_f * 13.0) * 0.7
                             + noise(sv * 0.8 - t * 2.4, a * 2.6 + id_f * 5.0) * 0.3;
                         let th = 0.6 - 0.22 * kk + 0.12 * a * a;
@@ -556,8 +614,8 @@ impl VolcanoNight {
                         cg = mix(cg, lg, edge);
                         cb = mix(cb, lb, edge);
                     } else if self.crack[k] > 0.01 {
-                        let pulse = 0.55 + 0.45 * (t * 0.9 + self.phase[k]).sin();
-                        let g = self.crack[k] * pulse * (0.5 + rg);
+                        let pulse = 0.55 + 0.45 * fast_sin(t * 0.9 + self.phase[k]);
+                        let g = self.crack[k] * pulse * (0.5 + self.riv_glow[k]);
                         cr += 0.75 * g;
                         cg += 0.18 * g;
                         cb += 0.03 * g;
@@ -572,7 +630,7 @@ impl VolcanoNight {
                         .clamp(0, ((self.shore_at[sx] * SCALE).floor() as i32 - 1).max(0)) as usize;
                     let sk = sy * W + sx;
                     let band = 0.3 + 1.1 * smooth(0.35, 0.7, w);
-                    let dim = 1.05 * (1.0 - depth / 45.0);
+                    let dim = 1.05 * (1.0 - depth * (1.0 / 45.0));
                     let rr = 0.5 * self.r_buf[sk] + 0.25 * (self.r_buf[sk - 1] + self.r_buf[sk + 1]);
                     let rg = 0.5 * self.g_buf[sk] + 0.25 * (self.g_buf[sk - 1] + self.g_buf[sk + 1]);
                     let rb = 0.5 * self.b_buf[sk] + 0.25 * (self.b_buf[sk - 1] + self.b_buf[sk + 1]);
@@ -586,7 +644,7 @@ impl VolcanoNight {
                 }
 
                 if m != LAKE {
-                    let vg = (-dc / 1.4).exp() * 1.3 + (-dc / 5.0).exp() * 0.2;
+                    let vg = self.vg_arr[k];
                     cr += vg + self.add_r[k];
                     cg += vg * 0.55 + self.add_g[k];
                     cb += vg * 0.18 + self.add_b[k];
@@ -618,9 +676,10 @@ impl VolcanoNight {
                 let cr = (self.r_buf[k] - 0.025).max(0.0);
                 let cg = (self.g_buf[k] - 0.025).max(0.0);
                 let cbl = (self.b_buf[k] - 0.025).max(0.0);
-                write_halftone(
+                write_halftone_fast(
                     cells,
-                    &mut self.lut,
+                    &self.lut,
+                    &self.pow_lut,
                     k,
                     r,
                     x,

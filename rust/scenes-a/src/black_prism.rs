@@ -1,4 +1,7 @@
-use crate::common::{clamp01, hash, mix, noise, smooth, PaletteLut, H, INV_S, N, SCALE as RES_SCALE, W};
+use crate::common::{
+    clamp01, fast_pow085, fast_sin, hash, mix, noise2, smooth, PaletteLut, H, INV_S, N,
+    SCALE as RES_SCALE, W,
+};
 
 const PALETTE: [[u8; 3]; 27] = [
     [0x16, 0x16, 0x16], [0x24, 0x24, 0x24], [0x36, 0x36, 0x36], [0x4a, 0x4a, 0x4a],
@@ -87,30 +90,63 @@ struct Mote {
     tw: f32,
 }
 
+struct TopCell {
+    k: usize,
+    r: usize,
+    x: usize,
+    xf: f32,
+    yf: f32,
+    has_beam: bool,
+    beam_core: f32,
+    beam_halo: f32,
+    beam_s: f32,
+    has_fan: bool,
+    fan_u: f32,
+    fan_r: f32,
+    fan_w: f32,
+    fan_sr: f32,
+    fan_sg: f32,
+    fan_sb: f32,
+    fan_edge: f32,
+    spot_base: f32,
+    exit_base: f32,
+    c: f32,
+    py: f32,
+    sheen: f32,
+    inner: f32,
+    ghost: f32,
+    tint: f32,
+    rim_e: f32,
+    rim_near: f32,
+    rim_top: f32,
+}
+
+struct FloorCell {
+    k: usize,
+    r: usize,
+    x: usize,
+    row_m: usize,
+    fall: f32,
+    h0: f32,
+    spill_r: f32,
+    spill_g: f32,
+    spill_b: f32,
+}
+
 pub struct BlackPrism {
     lut: PaletteLut,
     floor_row: usize,
-    ax: f32,
-    ay: f32,
     by: f32,
-    ex: f32,
-    ey: f32,
-    xx: f32,
-    xy: f32,
-    cov: Vec<f32>,
-    rim: Vec<f32>,
-    beam_d: Vec<f32>,
-    beam_s: Vec<f32>,
-    inner: Vec<f32>,
-    ghost: Vec<f32>,
-    fan_u: Vec<f32>,
-    fan_r: Vec<f32>,
-    sheen: Vec<f32>,
     motes: Vec<Mote>,
     spark: Vec<f32>,
+    spark_dirty: Vec<usize>,
     r_buf: Vec<f32>,
     g_buf: Vec<f32>,
     b_buf: Vec<f32>,
+    blank_cells: Vec<u8>,
+    top_cells: Vec<TopCell>,
+    floor_cells: Vec<FloorCell>,
+    floor_wob: Vec<isize>,
 }
 
 impl BlackPrism {
@@ -257,174 +293,315 @@ impl BlackPrism {
             });
         }
 
-        Self {
-            lut: PaletteLut::new(&PALETTE),
-            floor_row,
-            ax,
-            ay,
-            by,
-            ex,
-            ey,
-            xx,
-            xy,
-            cov,
-            rim,
-            beam_d,
-            beam_s,
-            inner,
-            ghost,
-            fan_u,
-            fan_r,
-            sheen,
-            motes,
-            spark: vec![0.0; N],
-            r_buf: vec![0.0; N],
-            g_buf: vec![0.0; N],
-            b_buf: vec![0.0; N],
-        }
-    }
-
-    pub fn render(&mut self, t: f32, cells: &mut [u8]) {
-        let pulse = 0.84 + 0.16 * (t * 1.6).sin();
-        self.spark.fill(0.0);
-        let wf = 200.0f32;
-        let ff = self.by;
-        for m in &self.motes {
-            let x = (m.mx + m.vx * t + 2.0 * (t * 0.4 + m.ph).sin()).rem_euclid(wf);
-            let y = (m.my + m.vy * t + 1.5 * (t * 0.3 + m.ph * 2.0).sin()).rem_euclid(ff);
-            let rx = (x * RES_SCALE).floor() as usize;
-            let ry = (y * RES_SCALE).floor() as usize;
-            if rx < W && ry < H {
-                let k = ry * W + rx;
-                let s = (0.5 + 0.5 * (t * m.tw + m.ph).sin()).powi(3);
-                if s > self.spark[k] {
-                    self.spark[k] = s;
-                }
-            }
+        let lut = PaletteLut::new(&PALETTE);
+        let mut blank_cells = vec![0u8; N * 4];
+        for k in 0..N {
+            blank_cells[k * 4] = 255;
         }
 
-        for r in 0..H {
+        let mut top_cells = Vec::new();
+        for r in 0..floor_row {
             let yf = (r as f32 + 0.5) * INV_S;
             for x in 0..W {
                 let k = r * W + x;
                 let xf = (x as f32 + 0.5) * INV_S;
-                let (mut cr, mut cg, mut cbl) = (0.0f32, 0.0f32, 0.0f32);
-
-                if r >= self.floor_row {
-                    let below_r = r - self.floor_row;
-                    let below = below_r as f32 * INV_S;
-                    let m = (self.floor_row - 1 - below_r) * W;
-                    let wob = (0.7 * RES_SCALE * (yf * 1.7 + t * 2.0).sin()).round() as isize;
-                    let xi = x as isize;
-                    let x0 = (xi - 1 + wob).clamp(0, (W - 1) as isize) as usize;
-                    let x1 = (xi + 1 + wob).clamp(0, (W - 1) as isize) as usize;
-                    let xc = (xi + wob).clamp(0, (W - 1) as isize) as usize;
-                    let fall = 0.6 * (-below / 10.0).exp();
-                    cr = (self.r_buf[m + x0] + 2.0 * self.r_buf[m + xc] + self.r_buf[m + x1]) * 0.25 * fall;
-                    cg = (self.g_buf[m + x0] + 2.0 * self.g_buf[m + xc] + self.g_buf[m + x1]) * 0.25 * fall;
-                    cbl = (self.b_buf[m + x0] + 2.0 * self.b_buf[m + xc] + self.b_buf[m + x1]) * 0.25 * fall;
-                    if below_r == 0 {
-                        let q = (xf - self.ax) / 60.0;
-                        let h = 0.1 + 0.25 * (-q * q).exp();
-                        cr += h;
-                        cg += h;
-                        cbl += h;
-                    }
-                    if xf > self.xx {
-                        let u = clamp01((xf - self.xx) / (200.0 - self.xx));
-                        let [sr, sg, sb] = spectrum(0.55 + 0.45 * u);
-                        let spill = 0.13 * smooth(0.0, 0.25, u) * (-below / 4.0).exp() * pulse;
-                        cr += sr * spill;
-                        cg += sg * spill;
-                        cbl += sb * spill;
-                    }
+                let c = cov[k];
+                let bd = beam_d[k];
+                let bs = beam_s[k];
+                let has_beam = bd < 30.0;
+                let (beam_core, beam_halo) = if has_beam {
+                    let s_w = smooth(0.0, 6.0, bs) * (1.0 - c * 0.9);
+                    ((-(bd / 1.45).powi(2)).exp() * 1.3 * s_w, (-bd / 2.2).exp() * 0.3 * s_w)
                 } else {
-                    let c = self.cov[k];
-                    let (mut lr, mut lg, mut lb) = (0.0f32, 0.0f32, 0.0f32);
-                    let bd = self.beam_d[k];
-                    if bd < 30.0 {
-                        let wave = 0.85 + 0.15 * (self.beam_s[k] * 0.16 - t * 7.0).sin();
-                        let core = (-(bd / 1.45).powi(2)).exp() * 1.3 * pulse * wave;
-                        let halo = (-bd / 2.2).exp() * 0.3 * pulse;
-                        let v = (core + halo) * smooth(0.0, 6.0, self.beam_s[k]) * (1.0 - c * 0.9);
-                        lr += v;
-                        lg += v;
-                        lb += v * 1.02;
-                    }
+                    (0.0, 0.0)
+                };
 
-                    let u = self.fan_u[k];
-                    if u > -0.3 && u < 1.3 && c < 0.9 {
-                        let d = self.fan_r[k];
-                        let band = smooth(-0.05, 0.04, u) * smooth(1.05, 0.96, u);
-                        let [sr, sg, sb] = spectrum(u);
-                        if band > 0.0 {
-                            let shimmer = 0.82
-                                + 0.18 * noise(u * 16.0 + t * 0.5, d * 0.05 - t * 0.9)
-                                + 0.08 * (d * 0.32 - t * 5.0 + u * 4.0).sin();
-                            let v = band * shimmer * pulse * (0.75 + 0.35 * (-d / 30.0).exp()) * smooth(0.0, 4.0, d) * (1.0 - c);
-                            lr += sr * v;
-                            lg += sg * v;
-                            lb += sb * v;
-                        }
-                        let edge = (-0.0f32.max(-u).max(u - 1.0) * 12.0).exp() * (1.0 - band) * 0.12 * smooth(0.0, 10.0, d) * (1.0 - c);
-                        lr += sr * edge;
-                        lg += sg * edge;
-                        lb += sb * edge;
-                    }
+                let u = fan_u[k];
+                let d = fan_r[k];
+                let has_fan = u > -0.3 && u < 1.3 && c < 0.9;
+                let (fan_w, fan_sr, fan_sg, fan_sb, fan_edge) = if has_fan {
+                    let band = smooth(-0.05, 0.04, u) * smooth(1.05, 0.96, u);
+                    let [sr, sg, sb] = spectrum(u);
+                    let fw = if band > 0.0 {
+                        band * (0.75 + 0.35 * (-d / 30.0).exp()) * smooth(0.0, 4.0, d) * (1.0 - c)
+                    } else {
+                        0.0
+                    };
+                    let fe = (-0.0f32.max(-u).max(u - 1.0) * 12.0).exp() * (1.0 - band) * 0.12 * smooth(0.0, 10.0, d) * (1.0 - c);
+                    (fw, sr, sg, sb, fe)
+                } else {
+                    (0.0, 0.0, 0.0, 0.0, 0.0)
+                };
 
-                    let de = ((xf - self.ex).powi(2) + (yf - self.ey).powi(2)).sqrt();
-                    let dx = ((xf - self.xx).powi(2) + (yf - self.xy).powi(2)).sqrt();
-                    let spot = ((-de / 2.2).exp() * 1.1 + (-de / 7.0).exp() * 0.08) * pulse;
-                    lr += spot;
-                    lg += spot;
-                    lb += spot;
-                    let exit = ((-dx / 2.0).exp() * 0.7 + (-dx / 7.0).exp() * 0.08) * pulse;
-                    lr += exit;
-                    lg += exit * 0.97;
-                    lb += exit * 0.95;
+                let de = ((xf - ex).powi(2) + (yf - ey).powi(2)).sqrt();
+                let dx = ((xf - xx).powi(2) + (yf - xy).powi(2)).sqrt();
+                let spot_base = (-de / 2.2).exp() * 1.1 + (-de / 7.0).exp() * 0.08;
+                let exit_base = (-dx / 2.0).exp() * 0.7 + (-dx / 7.0).exp() * 0.08;
+                let rim_e = rim[k];
 
-                    let lp = lr.max(lg).max(lb);
-                    if self.spark[k] > 0.0 && lp > 0.02 {
-                        let s = self.spark[k] * (lp * 4.0).min(1.0) * 1.4;
-                        let n = 1.0 / lp.max(1e-3);
-                        cr += s * (0.5 + 0.5 * lr * n);
-                        cg += s * (0.5 + 0.5 * lg * n);
-                        cbl += s * (0.5 + 0.5 * lb * n);
-                    }
-                    cr += lr;
-                    cg += lg;
-                    cbl += lb;
-
-                    if c > 0.01 {
-                        let py = (yf - self.ay) / (self.by - self.ay);
-                        let drift = 0.5 + 0.5 * (t * 0.5 + (xf - yf) * 0.04).sin();
-                        let mut g = 0.012 * py + self.sheen[k] * (0.5 + 0.5 * drift);
-                        g += self.inner[k] * 0.55 * pulse + self.ghost[k] * 0.08;
-                        let tint = smooth(0.4, 1.0, (xf - self.ex) / (self.xx - self.ex)) * self.inner[k] * 0.25;
-                        cr += c * (g + tint * 0.3);
-                        cg += c * (g + tint * 0.15);
-                        cbl += c * (g + tint * 0.45);
-                    }
-
-                    let e = self.rim[k];
-                    if e > 0.02 {
-                        let near = (-de / 16.0).exp() * 0.5 + (-dx / 16.0).exp() * 0.35;
-                        let da = ((xf - self.ax).powi(2) + (yf - self.ay).powi(2)).sqrt();
-                        let top = (-da / 10.0).exp() * 0.25;
-                        let v = e * (0.62 + near * pulse + top);
-                        cr += v;
-                        cg += v;
-                        cbl += v;
-                    }
+                if !has_beam && !has_fan && c <= 0.01 && rim_e <= 0.02 && spot_base + exit_base < 1e-4 {
+                    continue;
                 }
 
-                self.r_buf[k] = cr;
-                self.g_buf[k] = cg;
-                self.b_buf[k] = cbl;
+                let (rim_near, rim_top) = if rim_e > 0.02 {
+                    let near = (-de / 16.0).exp() * 0.5 + (-dx / 16.0).exp() * 0.35;
+                    let da = ((xf - ax).powi(2) + (yf - ay).powi(2)).sqrt();
+                    let top = (-da / 10.0).exp() * 0.25;
+                    (near, top)
+                } else {
+                    (0.0, 0.0)
+                };
 
+                let py = (yf - ay) / (by - ay);
+                let tint = smooth(0.4, 1.0, (xf - ex) / (xx - ex)) * inner[k] * 0.25;
+
+                top_cells.push(TopCell {
+                    k,
+                    r,
+                    x,
+                    xf,
+                    yf,
+                    has_beam,
+                    beam_core,
+                    beam_halo,
+                    beam_s: bs,
+                    has_fan,
+                    fan_u: u,
+                    fan_r: d,
+                    fan_w,
+                    fan_sr,
+                    fan_sg,
+                    fan_sb,
+                    fan_edge,
+                    spot_base,
+                    exit_base,
+                    c,
+                    py,
+                    sheen: sheen[k],
+                    inner: inner[k],
+                    ghost: ghost[k],
+                    tint,
+                    rim_e,
+                    rim_near,
+                    rim_top,
+                });
+            }
+        }
+
+        let mut floor_cells = Vec::with_capacity((H - floor_row) * W);
+        for r in floor_row..H {
+            let below_r = r - floor_row;
+            let below = below_r as f32 * INV_S;
+            let row_m = (floor_row - 1 - below_r) * W;
+            let fall = 0.6 * (-below / 10.0).exp();
+            let e_below = (-below / 4.0).exp();
+            for x in 0..W {
+                let k = r * W + x;
+                let xf = (x as f32 + 0.5) * INV_S;
+                let h0 = if below_r == 0 {
+                    let q = (xf - ax) / 60.0;
+                    0.1 + 0.25 * (-q * q).exp()
+                } else {
+                    0.0
+                };
+                let (spill_r, spill_g, spill_b) = if xf > xx {
+                    let u = clamp01((xf - xx) / (200.0 - xx));
+                    let [sr, sg, sb] = spectrum(0.55 + 0.45 * u);
+                    let spill = 0.13 * smooth(0.0, 0.25, u) * e_below;
+                    (sr * spill, sg * spill, sb * spill)
+                } else {
+                    (0.0, 0.0, 0.0)
+                };
+                floor_cells.push(FloorCell {
+                    k,
+                    r,
+                    x,
+                    row_m,
+                    fall,
+                    h0,
+                    spill_r,
+                    spill_g,
+                    spill_b,
+                });
+            }
+        }
+
+        Self {
+            lut,
+            floor_row,
+            by,
+            motes,
+            spark: vec![0.0; N],
+            spark_dirty: Vec::with_capacity(DUST),
+            r_buf: vec![0.0; N],
+            g_buf: vec![0.0; N],
+            b_buf: vec![0.0; N],
+            blank_cells,
+            top_cells,
+            floor_cells,
+            floor_wob: vec![0; H - floor_row],
+        }
+    }
+
+    pub fn render(&mut self, t: f32, cells: &mut [u8]) {
+        cells.copy_from_slice(&self.blank_cells);
+
+        for &idx in &self.spark_dirty {
+            unsafe {
+                *self.spark.get_unchecked_mut(idx) = 0.0;
+            }
+        }
+        self.spark_dirty.clear();
+
+        let pulse = 0.84 + 0.16 * fast_sin(t * 1.6);
+        let wf = 200.0f32;
+        let ff = self.by;
+        for m in &self.motes {
+            let x = (m.mx + m.vx * t + 2.0 * fast_sin(t * 0.4 + m.ph)).rem_euclid(wf);
+            let y = (m.my + m.vy * t + 1.5 * fast_sin(t * 0.3 + m.ph * 2.0)).rem_euclid(ff);
+            let rx = (x * RES_SCALE).floor() as usize;
+            let ry = (y * RES_SCALE).floor() as usize;
+            if rx < W && ry < H {
+                let k = ry * W + rx;
+                let a = 0.5 + 0.5 * fast_sin(t * m.tw + m.ph);
+                let s = a * a * a;
+                unsafe {
+                    let sp = self.spark.get_unchecked_mut(k);
+                    if *sp == 0.0 {
+                        self.spark_dirty.push(k);
+                    }
+                    if s > *sp {
+                        *sp = s;
+                    }
+                }
+            }
+        }
+
+        let t70 = t * 7.0;
+        let t05 = t * 0.5;
+        let t09 = t * 0.9;
+        let t50 = t * 5.0;
+
+        for tc in &self.top_cells {
+            let k = tc.k;
+            let mut lr = 0.0f32;
+            let mut lg = 0.0f32;
+            let mut lb = 0.0f32;
+
+            if tc.has_beam {
+                let wave = 0.85 + 0.15 * fast_sin(tc.beam_s * 0.16 - t70);
+                let v = (tc.beam_core * wave + tc.beam_halo) * pulse;
+                lr += v;
+                lg += v;
+                lb += v * 1.02;
+            }
+
+            if tc.has_fan {
+                if tc.fan_w > 0.0 {
+                    let shimmer = 0.82
+                        + 0.18 * noise2(tc.fan_u * 16.0 + t05, tc.fan_r * 0.05 - t09)
+                        + 0.08 * fast_sin(tc.fan_r * 0.32 - t50 + tc.fan_u * 4.0);
+                    let v = tc.fan_w * shimmer * pulse;
+                    lr += tc.fan_sr * v;
+                    lg += tc.fan_sg * v;
+                    lb += tc.fan_sb * v;
+                }
+                if tc.fan_edge > 0.0 {
+                    lr += tc.fan_sr * tc.fan_edge;
+                    lg += tc.fan_sg * tc.fan_edge;
+                    lb += tc.fan_sb * tc.fan_edge;
+                }
+            }
+
+            let spot = tc.spot_base * pulse;
+            let exit = tc.exit_base * pulse;
+            lr += spot + exit;
+            lg += spot + exit * 0.97;
+            lb += spot + exit * 0.95;
+
+            let mut cr = lr;
+            let mut cg = lg;
+            let mut cbl = lb;
+
+            let sp = unsafe { *self.spark.get_unchecked(k) };
+            if sp > 0.0 {
+                let lp = lr.max(lg).max(lb);
+                if lp > 0.02 {
+                    let s = sp * (lp * 4.0).min(1.0) * 1.4;
+                    let n = 1.0 / lp.max(1e-3);
+                    cr += s * (0.5 + 0.5 * lr * n);
+                    cg += s * (0.5 + 0.5 * lg * n);
+                    cbl += s * (0.5 + 0.5 * lb * n);
+                }
+            }
+
+            if tc.c > 0.01 {
+                let drift = 0.5 + 0.5 * fast_sin(t05 + (tc.xf - tc.yf) * 0.04);
+                let g = 0.012 * tc.py
+                    + tc.sheen * (0.5 + 0.5 * drift)
+                    + tc.inner * 0.55 * pulse
+                    + tc.ghost * 0.08;
+                cr += tc.c * (g + tc.tint * 0.3);
+                cg += tc.c * (g + tc.tint * 0.15);
+                cbl += tc.c * (g + tc.tint * 0.45);
+            }
+
+            if tc.rim_e > 0.02 {
+                let v = tc.rim_e * (0.62 + tc.rim_near * pulse + tc.rim_top);
+                cr += v;
+                cg += v;
+                cbl += v;
+            }
+
+            unsafe {
+                *self.r_buf.get_unchecked_mut(k) = cr;
+                *self.g_buf.get_unchecked_mut(k) = cg;
+                *self.b_buf.get_unchecked_mut(k) = cbl;
+            }
+
+            let peak = cr.max(cg).max(cbl).max(1e-4);
+            let level = clamp01(fast_pow085(peak) * 0.95);
+            self.lut.write_halftone(cells, k, tc.r, tc.x, cr, cg, cbl, level, peak);
+        }
+
+        let t20 = t * 2.0;
+        for r in self.floor_row..H {
+            let yf = (r as f32 + 0.5) * INV_S;
+            self.floor_wob[r - self.floor_row] = (0.7 * RES_SCALE * fast_sin(yf * 1.7 + t20)).round() as isize;
+        }
+
+        for fc in &self.floor_cells {
+            let wob = unsafe { *self.floor_wob.get_unchecked(fc.r - self.floor_row) };
+            let xi = fc.x as isize;
+            let x0 = (xi - 1 + wob).clamp(0, (W - 1) as isize) as usize;
+            let x1 = (xi + 1 + wob).clamp(0, (W - 1) as isize) as usize;
+            let xc = (xi + wob).clamp(0, (W - 1) as isize) as usize;
+            let m = fc.row_m;
+            let f4 = fc.fall * 0.25;
+            unsafe {
+                let mut cr = (*self.r_buf.get_unchecked(m + x0)
+                    + 2.0 * *self.r_buf.get_unchecked(m + xc)
+                    + *self.r_buf.get_unchecked(m + x1))
+                    * f4
+                    + fc.h0
+                    + fc.spill_r * pulse;
+                let mut cg = (*self.g_buf.get_unchecked(m + x0)
+                    + 2.0 * *self.g_buf.get_unchecked(m + xc)
+                    + *self.g_buf.get_unchecked(m + x1))
+                    * f4
+                    + fc.h0
+                    + fc.spill_g * pulse;
+                let mut cbl = (*self.b_buf.get_unchecked(m + x0)
+                    + 2.0 * *self.b_buf.get_unchecked(m + xc)
+                    + *self.b_buf.get_unchecked(m + x1))
+                    * f4
+                    + fc.h0
+                    + fc.spill_b * pulse;
                 let peak = cr.max(cg).max(cbl).max(1e-4);
-                let level = clamp01(peak.powf(0.85) * 0.95);
-                self.lut.write_halftone(cells, k, r, x, cr, cg, cbl, level, peak);
+                let level = clamp01(fast_pow085(peak) * 0.95);
+                if level > 0.01 {
+                    self.lut.write_halftone(cells, fc.k, fc.r, fc.x, cr, cg, cbl, level, peak);
+                }
             }
         }
     }

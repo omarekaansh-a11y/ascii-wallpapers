@@ -123,8 +123,7 @@ uniform sampler2D uCellTex;
 uniform sampler2D uAtlasTex;
 uniform vec2 uGridSize;     // (cols, rows)
 uniform vec2 uViewScale;    // aspect-fit scale
-uniform vec2 uAtlasCellPx;  // (cellW, cellH) in atlas pixels
-uniform vec2 uAtlasTexSize; // (atlasW, atlasH) in pixels
+uniform vec2 uHalfTexel;    // 0.5 / (cellW, cellH) in atlas pixels
 uniform vec3 uGround;
 uniform float uCompositeGround; // 1.0 = composite over ground, 0.0 = transparent bg for bloom pass
 
@@ -137,7 +136,8 @@ void main() {
     return;
   }
 
-  vec2 cellCoord = floor(fittedUv * uGridSize);
+  vec2 gridCoord = fittedUv * uGridSize;
+  vec2 cellCoord = floor(gridCoord);
   vec2 cellSampleUv = (cellCoord + 0.5) / uGridSize;
   vec4 cell = ${sampleFn}(uCellTex, cellSampleUv);
 
@@ -147,16 +147,13 @@ void main() {
     return;
   }
 
-  float col = mod(glyphIdx, 16.0);
-  float row = floor(glyphIdx / 16.0);
+  float row = floor(glyphIdx * 0.0625);
+  float col = glyphIdx - row * 16.0;
 
-  vec2 localUv = fract(fittedUv * uGridSize);
+  vec2 localUv = fract(gridCoord);
   // Clamp half-texel inward within the glyph cell to prevent atlas neighbor bleeding
-  vec2 halfTexel = 0.5 / uAtlasCellPx;
-  vec2 clampedLocal = clamp(localUv, halfTexel, 1.0 - halfTexel);
-
-  vec2 atlasPx = (vec2(col, row) + clampedLocal) * uAtlasCellPx;
-  vec2 atlasUv = atlasPx / uAtlasTexSize;
+  vec2 clampedLocal = clamp(localUv, uHalfTexel, 1.0 - uHalfTexel);
+  vec2 atlasUv = (vec2(col, row) + clampedLocal) * 0.0625;
 
   float alpha = ${sampleFn}(uAtlasTex, atlasUv).a;
   vec3 fg = cell.gba;
@@ -212,8 +209,7 @@ out vec4 fragColor;
 void main() {
   vec4 ascii = texture(uAsciiTex, vUv);
   vec4 bloom = texture(uBloomTex, vUv);
-  vec3 col = mix(uGround, ascii.rgb / max(ascii.a, 1e-4), ascii.a);
-  col += bloom.rgb * uBloomIntensity;
+  vec3 col = uGround * (1.0 - ascii.a) + ascii.rgb + bloom.rgb * uBloomIntensity;
   fragColor = vec4(col, 1.0);
 }`
     : `precision highp float;
@@ -225,8 +221,7 @@ uniform float uBloomIntensity;
 void main() {
   vec4 ascii = texture2D(uAsciiTex, vUv);
   vec4 bloom = texture2D(uBloomTex, vUv);
-  vec3 col = mix(uGround, ascii.rgb / max(ascii.a, 1e-4), ascii.a);
-  col += bloom.rgb * uBloomIntensity;
+  vec3 col = uGround * (1.0 - ascii.a) + ascii.rgb + bloom.rgb * uBloomIntensity;
   gl_FragColor = vec4(col, 1.0);
 }`;
 
@@ -286,8 +281,7 @@ export function createWebGLAsciiRenderer(canvas, options = {}) {
     uAtlasTex: gl.getUniformLocation(asciiProg, 'uAtlasTex'),
     uGridSize: gl.getUniformLocation(asciiProg, 'uGridSize'),
     uViewScale: gl.getUniformLocation(asciiProg, 'uViewScale'),
-    uAtlasCellPx: gl.getUniformLocation(asciiProg, 'uAtlasCellPx'),
-    uAtlasTexSize: gl.getUniformLocation(asciiProg, 'uAtlasTexSize'),
+    uHalfTexel: gl.getUniformLocation(asciiProg, 'uHalfTexel'),
     uGround: gl.getUniformLocation(asciiProg, 'uGround'),
     uCompositeGround: gl.getUniformLocation(asciiProg, 'uCompositeGround'),
   };
@@ -313,8 +307,21 @@ export function createWebGLAsciiRenderer(canvas, options = {}) {
     gl.bindVertexArray(vao);
     gl.enableVertexAttribArray(0);
     gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
-    gl.bindVertexArray(null);
+  } else {
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
   }
+
+  // Bind static sampler units once per program
+  gl.useProgram(asciiProg);
+  gl.uniform1i(uAscii.uCellTex, 0);
+  gl.uniform1i(uAscii.uAtlasTex, 1);
+  gl.useProgram(downsampleProg);
+  gl.uniform1i(uDown.uSrcTex, 0);
+  gl.useProgram(compositeProg);
+  gl.uniform1i(uComp.uAsciiTex, 0);
+  gl.uniform1i(uComp.uBloomTex, 1);
+  gl.useProgram(null);
 
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
   gl.disable(gl.DEPTH_TEST);
@@ -344,6 +351,7 @@ export function createWebGLAsciiRenderer(canvas, options = {}) {
   let contextLost = false;
   let cols = 0;
   let rows = 0;
+  let expectedBytes = 0;
   let cellAspect = options.cellAspect || 2.0;
   let groundRgb = parseGroundColor(null);
   let useCover = true;
@@ -351,8 +359,79 @@ export function createWebGLAsciiRenderer(canvas, options = {}) {
   let currentGlyphs = [];
   let atlasCellW = 32;
   let atlasCellH = 64;
-  let atlasTexW = atlasCellW * ATLAS_GRID;
-  let atlasTexH = atlasCellH * ATLAS_GRID;
+  let viewScaleX = 1.0;
+  let viewScaleY = 1.0;
+
+  // Cached WebGL state to eliminate redundant per-frame driver calls
+  let activeTexUnit = -1;
+  let boundTex0 = null;
+  let boundTex1 = null;
+  let boundFbo = undefined;
+  let currentProg = null;
+  let vpW = -1;
+  let vpH = -1;
+  let vaoBound = isWebGL2 && !!vao;
+  let asciiUniformsDirty = true;
+  let asciiCompositeGroundState = -1;
+  let compUniformsDirty = true;
+  let lastSubSrc = null;
+  let lastSubLen = 0;
+  let lastSubView = null;
+
+  function resetGLStateCache() {
+    activeTexUnit = -1;
+    boundTex0 = null;
+    boundTex1 = null;
+    boundFbo = undefined;
+    currentProg = null;
+    vpW = -1;
+    vpH = -1;
+    vaoBound = false;
+    asciiUniformsDirty = true;
+    asciiCompositeGroundState = -1;
+    compUniformsDirty = true;
+    lastSubSrc = null;
+    lastSubLen = 0;
+    lastSubView = null;
+  }
+
+  function bindTex(unit, tex) {
+    if (unit === 0) {
+      if (boundTex0 !== tex) {
+        if (activeTexUnit !== 0) { gl.activeTexture(gl.TEXTURE0); activeTexUnit = 0; }
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        boundTex0 = tex;
+      }
+    } else {
+      if (boundTex1 !== tex) {
+        if (activeTexUnit !== 1) { gl.activeTexture(gl.TEXTURE1); activeTexUnit = 1; }
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        boundTex1 = tex;
+      }
+    }
+  }
+
+  function bindFbo(fbo) {
+    if (boundFbo !== fbo) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+      boundFbo = fbo;
+    }
+  }
+
+  function setViewport(w, h) {
+    if (vpW !== w || vpH !== h) {
+      gl.viewport(0, 0, w, h);
+      vpW = w;
+      vpH = h;
+    }
+  }
+
+  function useProg(prog) {
+    if (currentProg !== prog) {
+      gl.useProgram(prog);
+      currentProg = prog;
+    }
+  }
 
   // Bloom FBOs: [fullResAscii, half, quarter, eighth]
   let fbos = [];
@@ -367,7 +446,7 @@ export function createWebGLAsciiRenderer(canvas, options = {}) {
 
   function createFBO(w, h) {
     const tex = gl.createTexture();
-    gl.bindTexture(gl.TEXTURE_2D, tex);
+    bindTex(0, tex);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -375,10 +454,10 @@ export function createWebGLAsciiRenderer(canvas, options = {}) {
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
 
     const fbo = gl.createFramebuffer();
-    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    bindFbo(fbo);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    return { fbo, tex, w, h };
+    bindFbo(null);
+    return { fbo, tex, w, h, invW: 1.0 / w, invH: 1.0 / h };
   }
 
   function ensureBloomFBOs() {
@@ -423,8 +502,9 @@ export function createWebGLAsciiRenderer(canvas, options = {}) {
     const { cw, ch } = computeAtlasCellSize();
     atlasCellW = cw;
     atlasCellH = ch;
-    atlasTexW = cw * ATLAS_GRID;
-    atlasTexH = ch * ATLAS_GRID;
+    const atlasTexW = cw * ATLAS_GRID;
+    const atlasTexH = ch * ATLAS_GRID;
+    asciiUniformsDirty = true;
 
     atlasCanvas.width = atlasTexW;
     atlasCanvas.height = atlasTexH;
@@ -464,37 +544,45 @@ export function createWebGLAsciiRenderer(canvas, options = {}) {
       atlasCtx.restore();
     }
 
-    gl.bindTexture(gl.TEXTURE_2D, atlasTex);
+    bindTex(1, atlasTex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, atlasCanvas);
   }
 
-  function computeViewScale() {
-    if (cols <= 0 || rows <= 0) return [1, 1];
+  function updateViewScale() {
+    if (cols <= 0 || rows <= 0) {
+      viewScaleX = 1.0;
+      viewScaleY = 1.0;
+      return;
+    }
     const vw = Math.max(1, canvas.width);
     const vh = Math.max(1, canvas.height);
     const viewAspect = vw / vh;
     const gridAspect = cols / (rows * cellAspect);
 
     if (useCover) {
-      return viewAspect > gridAspect
-        ? [1.0, gridAspect / viewAspect]
-        : [viewAspect / gridAspect, 1.0];
+      if (viewAspect > gridAspect) {
+        viewScaleX = 1.0;
+        viewScaleY = gridAspect / viewAspect;
+      } else {
+        viewScaleX = viewAspect / gridAspect;
+        viewScaleY = 1.0;
+      }
+    } else if (viewAspect > gridAspect) {
+      viewScaleX = viewAspect / gridAspect;
+      viewScaleY = 1.0;
+    } else {
+      viewScaleX = 1.0;
+      viewScaleY = gridAspect / viewAspect;
     }
-    return viewAspect > gridAspect
-      ? [viewAspect / gridAspect, 1.0]
-      : [1.0, gridAspect / viewAspect];
+    asciiUniformsDirty = true;
   }
 
   function drawQuad() {
-    if (isWebGL2 && vao) {
+    if (isWebGL2 && vao && !vaoBound) {
       gl.bindVertexArray(vao);
-      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-    } else {
-      gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
-      gl.enableVertexAttribArray(0);
-      gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
-      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      vaoBound = true;
     }
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
 
   function resize() {
@@ -517,6 +605,7 @@ export function createWebGLAsciiRenderer(canvas, options = {}) {
           rebuildAtlas(currentGlyphs);
         }
       }
+      updateViewScale();
     }
   }
 
@@ -528,6 +617,7 @@ export function createWebGLAsciiRenderer(canvas, options = {}) {
 
     cols = newCols;
     rows = newRows;
+    expectedBytes = cols * rows * 4;
     cellAspect = cfg.cellAspect > 0 ? cfg.cellAspect : (options.cellAspect || 2.0);
     groundRgb = parseGroundColor(cfg.ground);
     useCover = cfg.cover !== undefined ? !!cfg.cover : true;
@@ -536,12 +626,15 @@ export function createWebGLAsciiRenderer(canvas, options = {}) {
       : (cfg.bloom ? 0.5 : 0);
 
     currentGlyphs = cfg.glyphs ? Array.from(cfg.glyphs) : [];
+    asciiUniformsDirty = true;
+    compUniformsDirty = true;
 
     resize();
+    updateViewScale();
 
     if (!contextLost) {
       if (gridChanged) {
-        gl.bindTexture(gl.TEXTURE_2D, cellTex);
+        bindTex(0, cellTex);
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, cols, rows, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
       }
       rebuildAtlas(currentGlyphs);
@@ -553,82 +646,82 @@ export function createWebGLAsciiRenderer(canvas, options = {}) {
     }
   }
 
+  function uploadAsciiUniforms(compositeGround) {
+    if (asciiUniformsDirty) {
+      gl.uniform2f(uAscii.uGridSize, cols, rows);
+      gl.uniform2f(uAscii.uViewScale, viewScaleX, viewScaleY);
+      gl.uniform2f(uAscii.uHalfTexel, 0.5 / atlasCellW, 0.5 / atlasCellH);
+      gl.uniform3f(uAscii.uGround, groundRgb[0], groundRgb[1], groundRgb[2]);
+      asciiUniformsDirty = false;
+    }
+    if (asciiCompositeGroundState !== compositeGround) {
+      gl.uniform1f(uAscii.uCompositeGround, compositeGround);
+      asciiCompositeGroundState = compositeGround;
+    }
+  }
+
   function renderCellBuffer(uint8Array /* , t */) {
     if (destroyed || contextLost || cols <= 0 || rows <= 0 || !uint8Array) return;
-    const expectedBytes = cols * rows * 4;
-    if (uint8Array.byteLength < expectedBytes) return;
+    const byteLen = uint8Array.byteLength;
+    if (byteLen < expectedBytes) return;
 
-    const uploadView = uint8Array.byteLength === expectedBytes
-      ? uint8Array
-      : uint8Array.subarray(0, expectedBytes);
+    bindTex(0, cellTex);
+    if (byteLen === expectedBytes) {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, cols, rows, gl.RGBA, gl.UNSIGNED_BYTE, uint8Array);
+    } else if (isWebGL2) {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, cols, rows, gl.RGBA, gl.UNSIGNED_BYTE, uint8Array, 0);
+    } else {
+      if (lastSubSrc !== uint8Array || lastSubLen !== expectedBytes) {
+        lastSubSrc = uint8Array;
+        lastSubLen = expectedBytes;
+        lastSubView = uint8Array.subarray(0, expectedBytes);
+      }
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, cols, rows, gl.RGBA, gl.UNSIGNED_BYTE, lastSubView);
+    }
 
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, cellTex);
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, cols, rows, gl.RGBA, gl.UNSIGNED_BYTE, uploadView);
-
-    gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, atlasTex);
-
-    const [sx, sy] = computeViewScale();
+    bindTex(1, atlasTex);
 
     if (bloomIntensity > 0) {
       ensureBloomFBOs();
       const fullFbo = fbos[0];
 
       // Pass 1: Render ASCII grid (transparent background) into fullFbo
-      gl.bindFramebuffer(gl.FRAMEBUFFER, fullFbo.fbo);
-      gl.viewport(0, 0, fullFbo.w, fullFbo.h);
-      gl.useProgram(asciiProg);
-      gl.uniform1i(uAscii.uCellTex, 0);
-      gl.uniform1i(uAscii.uAtlasTex, 1);
-      gl.uniform2f(uAscii.uGridSize, cols, rows);
-      gl.uniform2f(uAscii.uViewScale, sx, sy);
-      gl.uniform2f(uAscii.uAtlasCellPx, atlasCellW, atlasCellH);
-      gl.uniform2f(uAscii.uAtlasTexSize, atlasTexW, atlasTexH);
-      gl.uniform3f(uAscii.uGround, groundRgb[0], groundRgb[1], groundRgb[2]);
-      gl.uniform1f(uAscii.uCompositeGround, 0.0);
+      bindFbo(fullFbo.fbo);
+      setViewport(fullFbo.w, fullFbo.h);
+      useProg(asciiProg);
+      uploadAsciiUniforms(0.0);
       drawQuad();
 
       // Passes 2-4: Progressive 1/2 -> 1/4 -> 1/8 multi-tap downsample blur
-      gl.useProgram(downsampleProg);
-      gl.uniform1i(uDown.uSrcTex, 0);
+      useProg(downsampleProg);
       for (let i = 1; i < fbos.length; i++) {
         const src = fbos[i - 1];
         const dst = fbos[i];
-        gl.bindFramebuffer(gl.FRAMEBUFFER, dst.fbo);
-        gl.viewport(0, 0, dst.w, dst.h);
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, src.tex);
-        gl.uniform2f(uDown.uTexelSize, 1.0 / src.w, 1.0 / src.h);
+        bindFbo(dst.fbo);
+        setViewport(dst.w, dst.h);
+        bindTex(0, src.tex);
+        gl.uniform2f(uDown.uTexelSize, src.invW, src.invH);
         drawQuad();
       }
 
       // Pass 5: Composite ASCII + bloom over ground color to screen
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      gl.viewport(0, 0, canvas.width, canvas.height);
-      gl.useProgram(compositeProg);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, fullFbo.tex);
-      gl.activeTexture(gl.TEXTURE1);
-      gl.bindTexture(gl.TEXTURE_2D, fbos[3].tex);
-      gl.uniform1i(uComp.uAsciiTex, 0);
-      gl.uniform1i(uComp.uBloomTex, 1);
-      gl.uniform3f(uComp.uGround, groundRgb[0], groundRgb[1], groundRgb[2]);
-      gl.uniform1f(uComp.uBloomIntensity, bloomIntensity);
+      bindFbo(null);
+      setViewport(canvas.width, canvas.height);
+      useProg(compositeProg);
+      bindTex(0, fullFbo.tex);
+      bindTex(1, fbos[3].tex);
+      if (compUniformsDirty) {
+        gl.uniform3f(uComp.uGround, groundRgb[0], groundRgb[1], groundRgb[2]);
+        gl.uniform1f(uComp.uBloomIntensity, bloomIntensity);
+        compUniformsDirty = false;
+      }
       drawQuad();
     } else {
       // Single-pass crisp rendering directly to screen
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      gl.viewport(0, 0, canvas.width, canvas.height);
-      gl.useProgram(asciiProg);
-      gl.uniform1i(uAscii.uCellTex, 0);
-      gl.uniform1i(uAscii.uAtlasTex, 1);
-      gl.uniform2f(uAscii.uGridSize, cols, rows);
-      gl.uniform2f(uAscii.uViewScale, sx, sy);
-      gl.uniform2f(uAscii.uAtlasCellPx, atlasCellW, atlasCellH);
-      gl.uniform2f(uAscii.uAtlasTexSize, atlasTexW, atlasTexH);
-      gl.uniform3f(uAscii.uGround, groundRgb[0], groundRgb[1], groundRgb[2]);
-      gl.uniform1f(uAscii.uCompositeGround, 1.0);
+      bindFbo(null);
+      setViewport(canvas.width, canvas.height);
+      useProg(asciiProg);
+      uploadAsciiUniforms(1.0);
       drawQuad();
     }
   }
@@ -640,6 +733,16 @@ export function createWebGLAsciiRenderer(canvas, options = {}) {
 
   function onContextRestored() {
     contextLost = false;
+    resetGLStateCache();
+    gl.useProgram(asciiProg);
+    gl.uniform1i(uAscii.uCellTex, 0);
+    gl.uniform1i(uAscii.uAtlasTex, 1);
+    gl.useProgram(downsampleProg);
+    gl.uniform1i(uDown.uSrcTex, 0);
+    gl.useProgram(compositeProg);
+    gl.uniform1i(uComp.uAsciiTex, 0);
+    gl.uniform1i(uComp.uBloomTex, 1);
+    gl.useProgram(null);
   }
 
   canvas.addEventListener('webglcontextlost', onContextLost, false);

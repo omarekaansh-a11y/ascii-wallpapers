@@ -1,5 +1,6 @@
 use crate::common::{
-    clamp01, fbm_p, hash, mix, noise_p, smooth, PaletteLut, BAYER, COVER, H, INV_S, N, SCALE, W,
+    clamp01, fast_exp_neg, fast_pow085, fast_sin, fbm_p, hash, mix, noise2, smooth, PaletteLut,
+    BAYER, COVER, H, INV_S, N, SCALE, W,
 };
 
 const PALETTE: [[u8; 3]; 25] = [
@@ -74,9 +75,19 @@ pub struct CloudSea {
     sl_buf: Vec<f32>,
     uu: Vec<f32>,
     dtop: Vec<f32>,
-    fr: Vec<f32>,
-    fg: Vec<f32>,
-    fb: Vec<f32>,
+    near_x: [f32; W],
+    fade_r: [f32; H],
+    sky_glow_base: Vec<f32>,
+    sky_dd: Vec<f32>,
+    star_amp: Vec<f32>,
+    star_freq: Vec<f32>,
+    star_phase: Vec<f32>,
+    sea_hg_base: Vec<f32>,
+    sea_bloom_base: Vec<f32>,
+    sea_haze: Vec<f32>,
+    sea_close: Vec<f32>,
+    sea_dy_scale: Vec<f32>,
+    sea_rim_inv: Vec<f32>,
 }
 
 impl CloudSea {
@@ -132,6 +143,51 @@ impl CloudSea {
             }
         }
 
+        let mut near_x = [0.0f32; W];
+        for x in 0..W {
+            let dx = (x as f32 + 0.5) * INV_S - SUN_X;
+            near_x[x] = (-dx.abs() / 55.0).exp();
+        }
+        let mut fade_r = [0.0f32; H];
+        for r in 0..H {
+            fade_r[r] = smooth(104.0, 94.0, (r as f32 + 0.5) * INV_S);
+        }
+        let mut sky_glow_base = vec![0.0f32; N];
+        let mut sky_dd = vec![0.0f32; N];
+        let mut star_amp = vec![0.0f32; N];
+        let mut star_freq = vec![0.0f32; N];
+        let mut star_phase = vec![0.0f32; N];
+        let mut sea_hg_base = vec![0.0f32; N];
+        let mut sea_bloom_base = vec![0.0f32; N];
+        for r in 0..H {
+            let y = (r as f32 + 0.5) * INV_S;
+            let dsy = y - SUN_Y;
+            for x in 0..W {
+                let k = r * W + x;
+                let dx = (x as f32 + 0.5) * INV_S - SUN_X;
+                let ds = (dx * dx + dsy * dsy * 2.2).sqrt();
+                sky_glow_base[k] = (-ds / 30.0).exp() * 0.3 + (-ds / 11.0).exp() * 0.35;
+                sky_dd[k] = (dx * dx + dsy * dsy).sqrt();
+                sea_hg_base[k] = (-ds / 26.0).exp() * 0.5 + 0.5 * near_x[x];
+                sea_bloom_base[k] = (-ds / 13.0).exp() * 0.5;
+                if y < 16.0 && hash(x as i32, (r * 5 + 3) as i32) > 0.992 {
+                    star_amp[k] = smooth(16.0, 2.0, y) * 0.7;
+                    star_freq[k] = 0.8 + hash(r as i32, x as i32) * 1.6;
+                    star_phase[k] = hash(x as i32, r as i32) * 6.28;
+                }
+            }
+        }
+        let mut sea_haze = Vec::with_capacity(nl);
+        let mut sea_close = Vec::with_capacity(nl);
+        let mut sea_dy_scale = Vec::with_capacity(nl);
+        let mut sea_rim_inv = Vec::with_capacity(nl);
+        for &dy_v in &dy {
+            sea_haze.push((-dy_v / 5.0).exp() * 0.85);
+            sea_close.push(smooth(3.0, 14.0, dy_v));
+            sea_dy_scale.push(0.9 + 0.12 * smooth(30.0, 4.0, dy_v));
+            sea_rim_inv.push(1.0 / (0.7 + 0.06 * dy_v));
+        }
+
         Self {
             lut: PaletteLut::new(&PALETTE),
             dy,
@@ -145,15 +201,61 @@ impl CloudSea {
             sl_buf: vec![0.0; N],
             uu: vec![0.0; N],
             dtop: vec![0.0; N],
-            fr: vec![0.0; N],
-            fg: vec![0.0; N],
-            fb: vec![0.0; N],
+            near_x,
+            fade_r,
+            sky_glow_base,
+            sky_dd,
+            star_amp,
+            star_freq,
+            star_phase,
+            sea_hg_base,
+            sea_bloom_base,
+            sea_haze,
+            sea_close,
+            sea_dy_scale,
+            sea_rim_inv,
+        }
+    }
+
+    #[inline(always)]
+    fn write_cloud_cell(
+        lut: &PaletteLut,
+        cells: &mut [u8],
+        k: usize,
+        r: usize,
+        x: usize,
+        cr: f32,
+        cg: f32,
+        cb: f32,
+        floor: f32,
+        fd: f32,
+    ) {
+        let peak = cr.max(cg).max(cb).max(1e-4);
+        let level = clamp01(floor + (1.0 - floor) * fast_pow085(peak) * 0.95) * fd;
+        let step = ((level * 3.0 + BAYER[((r & 3) << 2) | (x & 3)]).round() as i32)
+            .clamp(0, 3) as usize;
+        let off = k * 4;
+        unsafe {
+            if step == 0 {
+                *cells.get_unchecked_mut(off) = 255;
+                *cells.get_unchecked_mut(off + 1) = 0;
+                *cells.get_unchecked_mut(off + 2) = 0;
+                *cells.get_unchecked_mut(off + 3) = 0;
+            } else {
+                let want = ((level + 0.06) / *COVER.get_unchecked(step)).min(1.0);
+                let s = ((0.3 + 0.7 * want) * (0.4 + 0.6 * smooth(0.14, 0.5, level))) / peak;
+                let [pr, pg, pb] = lut.nearest_rgb(cr * s, cg * s, cb * s);
+                *cells.get_unchecked_mut(off) = (step - 1) as u8;
+                *cells.get_unchecked_mut(off + 1) = pr;
+                *cells.get_unchecked_mut(off + 2) = pg;
+                *cells.get_unchecked_mut(off + 3) = pb;
+            }
         }
     }
 
     pub fn render(&mut self, t: f32, cells: &mut [u8]) {
         let drift = t * 0.12;
-        let pulse = ((t / 4.0) * core::f32::consts::TAU).sin();
+        let pulse = fast_sin((t / 4.0) * core::f32::consts::TAU);
         self.mat.fill(SKY);
 
         let nl = self.dy.len();
@@ -180,15 +282,18 @@ impl CloudSea {
                     continue;
                 }
                 let slope = self.sl[o + i0] + (self.sl[o + i1] - self.sl[o + i0]) * f;
+                let inv_h = 1.0 / h;
                 for r in r0..ub {
                     let y = (r as f32 + 0.5) * INV_S;
                     let k = r * W + x;
-                    self.mat[k] = SEA;
-                    self.lay[k] = j as u8;
-                    self.sv[k] = (base - y) / h;
-                    self.sl_buf[k] = slope;
-                    self.uu[k] = u;
-                    self.dtop[k] = y - top;
+                    unsafe {
+                        *self.mat.get_unchecked_mut(k) = SEA;
+                        *self.lay.get_unchecked_mut(k) = j as u8;
+                        *self.sv.get_unchecked_mut(k) = (base - y) * inv_h;
+                        *self.sl_buf.get_unchecked_mut(k) = slope;
+                        *self.uu.get_unchecked_mut(k) = u;
+                        *self.dtop.get_unchecked_mut(k) = y - top;
+                    }
                 }
                 ub = r0;
             }
@@ -196,88 +301,86 @@ impl CloudSea {
 
         let sr = SR + 0.35 * pulse;
         let glow_k = 1.0 + 0.12 * pulse;
+        let t035 = t * 0.35;
+        let t025 = t * 0.25;
+
         for r in 0..H {
-            let y = (r as f32 + 0.5) * INV_S;
+            let fade = self.fade_r[r];
             for x in 0..W {
                 let k = r * W + x;
-                let m = self.mat[k];
-                let dx = (x as f32 + 0.5) * INV_S - SUN_X;
-                let dsy = y - SUN_Y;
-                let ds = (dx * dx + dsy * dsy * 2.2).sqrt();
-                let near = (-dx.abs() / 55.0).exp();
-                let (mut cr, mut cg, mut cb);
-                if m == SKY {
-                    let s = k * 3;
-                    cr = self.sky[s];
-                    cg = self.sky[s + 1];
-                    cb = self.sky[s + 2];
-                    let glow = ((-ds / 30.0).exp() * 0.3 + (-ds / 11.0).exp() * 0.35) * glow_k;
-                    cr += glow;
-                    cg += glow * 0.55;
-                    cb += glow * 0.18;
-                    let dd = (dx * dx + dsy * dsy).sqrt();
-                    if dd < sr + 0.6 {
-                        let e = dd / sr;
-                        let a = smooth(sr + 0.45, sr - 0.45, dd);
-                        cr = mix(cr, 1.0, a);
-                        cg = mix(cg, 0.94 - 0.3 * e * e * e, a);
-                        cb = mix(cb, 0.78 - 0.5 * e * e, a);
+                unsafe {
+                    let m = *self.mat.get_unchecked(k);
+                    let near = *self.near_x.get_unchecked(x);
+                    if m == SKY {
+                        let s = k * 3;
+                        let glow = *self.sky_glow_base.get_unchecked(k) * glow_k;
+                        let mut cr = *self.sky.get_unchecked(s) + glow;
+                        let mut cg = *self.sky.get_unchecked(s + 1) + glow * 0.55;
+                        let mut cb = *self.sky.get_unchecked(s + 2) + glow * 0.18;
+                        let dd = *self.sky_dd.get_unchecked(k);
+                        if dd < sr + 0.6 {
+                            let e = dd / sr;
+                            let a = smooth(sr + 0.45, sr - 0.45, dd);
+                            cr = mix(cr, 1.0, a);
+                            cg = mix(cg, 0.94 - 0.3 * e * e * e, a);
+                            cb = mix(cb, 0.78 - 0.5 * e * e, a);
+                        }
+                        let amp = *self.star_amp.get_unchecked(k);
+                        if amp > 0.0 {
+                            let tw = 0.55 + 0.45 * fast_sin(t * *self.star_freq.get_unchecked(k) + *self.star_phase.get_unchecked(k));
+                            let st = tw * amp;
+                            cr = cr.max(st * 0.95);
+                            cg = cg.max(st * 0.92);
+                            cb = cb.max(st * 0.86);
+                        }
+                        Self::write_cloud_cell(&self.lut, cells, k, r, x, cr, cg, cb, 0.04, 1.0);
+                    } else {
+                        let j = *self.lay.get_unchecked(k) as usize;
+                        let s = *self.sv.get_unchecked(k);
+                        let u = *self.uu.get_unchecked(k);
+                        let dt = *self.dtop.get_unchecked(k);
+                        let rim = fast_exp_neg(dt * *self.sea_rim_inv.get_unchecked(j));
+                        let face = clamp01(s);
+                        let sgn = if (x as f32 + 0.5) * INV_S < SUN_X { -1.0 } else { 1.0 };
+                        let side = clamp01(0.5 - *self.sl_buf.get_unchecked(k) * sgn * 0.9);
+                        let close = *self.sea_close.get_unchecked(j);
+                        let tex = (noise2(u * 3.2, s * 2.5 + j as f32 * 5.3) - 0.5) * 0.18 * close;
+                        let sh = noise2(u * 2.2 - t035, j as f32 * 1.7 + t025);
+                        let shimmer = smooth(0.55, 0.85, sh) * rim * (0.1 + 0.45 * near);
+                        let az = 0.25 + 0.9 * near;
+                        let mut b = (0.07 + 0.17 * face + 0.22 * (side - 0.5) * face + tex) * az
+                            + rim * (0.22 + 0.55 * near)
+                            + shimmer
+                            - 0.2 * smooth(0.0, -0.6, s);
+                        b = clamp01(b * *self.sea_dy_scale.get_unchecked(j));
+                        let ci = ((b * 255.0) as usize).min(255) * 3;
+                        let mut cr = *self.seat.get_unchecked(ci);
+                        let mut cg = *self.seat.get_unchecked(ci + 1);
+                        let mut cb = *self.seat.get_unchecked(ci + 2);
+                        let cool = (1.0 - near) * (1.0 - rim) * 0.7;
+                        cr = mix(cr, 0.07 * az, cool);
+                        cg = mix(cg, 0.068 * az, cool);
+                        cb = mix(cb, 0.072 * az, cool);
+                        let haze = *self.sea_haze.get_unchecked(j);
+                        let hg = *self.sea_hg_base.get_unchecked(k) * glow_k;
+                        cr = mix(cr, 0.17 + 0.83 * hg, haze);
+                        cg = mix(cg, 0.16 + 0.48 * hg, haze);
+                        cb = mix(cb, 0.17, haze);
+                        let bloom = *self.sea_bloom_base.get_unchecked(k) * glow_k * (0.4 + rim);
+                        cr += bloom;
+                        cg += bloom * 0.62;
+                        cb += bloom * 0.25;
+                        Self::write_cloud_cell(&self.lut, cells, k, r, x, cr, cg, cb, 0.06, fade);
                     }
-                    if y < 16.0 && hash(x as i32, (r * 5 + 3) as i32) > 0.992 {
-                        let tw = 0.55 + 0.45 * (t * (0.8 + hash(r as i32, x as i32) * 1.6) + hash(x as i32, r as i32) * 6.28).sin();
-                        let st = tw * smooth(16.0, 2.0, y) * 0.7;
-                        cr = cr.max(st * 0.95);
-                        cg = cg.max(st * 0.92);
-                        cb = cb.max(st * 0.86);
-                    }
-                } else {
-                    let j = self.lay[k] as usize;
-                    let dy = self.dy[j];
-                    let s = self.sv[k];
-                    let u = self.uu[k];
-                    let dt = self.dtop[k];
-                    let rim = (-dt / (0.7 + 0.06 * dy)).exp();
-                    let face = clamp01(s);
-                    let side = clamp01(0.5 - self.sl_buf[k] * if dx < 0.0 { -1.0 } else { 1.0 } * 0.9);
-                    let close = smooth(3.0, 14.0, dy);
-                    let tex = (noise_p(u * 3.2, s * 2.5 + j as f32 * 5.3, 0) - 0.5) * 0.18 * close;
-                    let sh = noise_p(u * 2.2 - t * 0.35, j as f32 * 1.7 + t * 0.25, 0);
-                    let shimmer = smooth(0.55, 0.85, sh) * rim * (0.1 + 0.45 * near);
-                    let az = 0.25 + 0.9 * near;
-                    let mut b = (0.07 + 0.17 * face + 0.22 * (side - 0.5) * face + tex) * az
-                        + rim * (0.22 + 0.55 * near)
-                        + shimmer;
-                    b -= 0.2 * smooth(0.0, -0.6, s);
-                    b = clamp01(b * (0.9 + 0.12 * smooth(30.0, 4.0, dy)));
-                    let ci = ((b * 255.0) as usize).min(255) * 3;
-                    cr = self.seat[ci];
-                    cg = self.seat[ci + 1];
-                    cb = self.seat[ci + 2];
-                    let cool = (1.0 - near) * (1.0 - rim) * 0.7;
-                    cr = mix(cr, 0.07 * az, cool);
-                    cg = mix(cg, 0.068 * az, cool);
-                    cb = mix(cb, 0.072 * az, cool);
-                    let haze = (-dy / 5.0).exp() * 0.85;
-                    let hg = ((-ds / 26.0).exp() * 0.5 + 0.5 * near) * glow_k;
-                    cr = mix(cr, 0.17 + 0.83 * hg, haze);
-                    cg = mix(cg, 0.16 + 0.48 * hg, haze);
-                    cb = mix(cb, 0.17, haze);
-                    let bloom = (-ds / 13.0).exp() * 0.5 * glow_k * (0.4 + rim);
-                    cr += bloom;
-                    cg += bloom * 0.62;
-                    cb += bloom * 0.25;
                 }
-                self.fr[k] = cr;
-                self.fg[k] = cg;
-                self.fb[k] = cb;
             }
         }
 
         for i in 0..3 {
             let fi = i as f32;
             let bx = (((t * (4.5 + fi * 0.4) + fi * 11.0 + 30.0).rem_euclid(240.0) - 20.0) * SCALE).floor() as i32;
-            let by = ((16.0 + fi * 2.6 + 0.8 * (t * 0.9 + fi * 2.0).sin()) * SCALE).round() as i32;
-            let up = (t * 7.0 + fi * 1.9).sin() > 0.0;
+            let by = ((16.0 + fi * 2.6 + 0.8 * fast_sin(t * 0.9 + fi * 2.0)) * SCALE).round() as i32;
+            let up = fast_sin(t * 7.0 + fi * 1.9) > 0.0;
             let cells_off = if up {
                 [(0, 0), (-1, -1), (1, -1), (-2, -1), (2, -1)]
             } else {
@@ -293,41 +396,7 @@ impl CloudSea {
                 if self.mat[k] != SKY {
                     continue;
                 }
-                self.fr[k] = 0.3;
-                self.fg[k] = 0.18;
-                self.fb[k] = 0.12;
-            }
-        }
-
-        for r in 0..H {
-            let fade = smooth(104.0, 94.0, (r as f32 + 0.5) * INV_S);
-            for x in 0..W {
-                let k = r * W + x;
-                let m = self.mat[k];
-                let floor = if m == SKY { 0.04 } else { 0.06 };
-                let fd = if m == SEA { fade } else { 1.0 };
-                let cr = self.fr[k];
-                let cg = self.fg[k];
-                let cb = self.fb[k];
-                let peak = cr.max(cg).max(cb).max(1e-4);
-                let level = clamp01(floor + (1.0 - floor) * peak.powf(0.85) * 0.95) * fd;
-                let step = ((level * 3.0 + BAYER[(r & 3) * 4 + (x & 3)]).round() as i32).clamp(0, 3) as usize;
-                let off = k * 4;
-                if step == 0 {
-                    cells[off] = 255;
-                    cells[off + 1] = 0;
-                    cells[off + 2] = 0;
-                    cells[off + 3] = 0;
-                } else {
-                    let want = ((level + 0.06) / COVER[step]).min(1.0);
-                    let s = ((0.3 + 0.7 * want) * (0.4 + 0.6 * smooth(0.14, 0.5, level))) / peak;
-                    let idx = self.lut.nearest(clamp01(cr * s), clamp01(cg * s), clamp01(cb * s)) as usize;
-                    let [pr, pg, pb] = PALETTE[idx];
-                    cells[off] = (step - 1) as u8;
-                    cells[off + 1] = pr;
-                    cells[off + 2] = pg;
-                    cells[off + 3] = pb;
-                }
+                Self::write_cloud_cell(&self.lut, cells, k, r as usize, x as usize, 0.3, 0.18, 0.12, 0.04, 1.0);
             }
         }
     }

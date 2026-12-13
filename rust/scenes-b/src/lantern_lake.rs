@@ -1,6 +1,6 @@
 use crate::common::{
-    clamp01, fbm_p, hash, mix, noise_p, smooth, write_halftone_cell, PaletteLut, BAYER, H, INV_S,
-    N, SCALE, W,
+    clamp01, fast_exp, fast_pow085, fast_sin, fbm_p, hash, mix, noise, noise_p, smooth,
+    write_halftone_cell_peak, PaletteLut, BAYER, H, INV_S, N, SCALE, W,
 };
 
 const WL: f32 = 64.0;
@@ -561,7 +561,7 @@ impl LanternLake {
                 let v = clamp01(((r as f32 + 0.5) * INV_S - top) / h);
                 let xn = (u.abs() / (0.34 - 0.08 * v)).min(1.0);
                 let q = intensity * (1.0 - 0.3 * xn * xn) * (0.78 + 0.42 * v);
-                let fl = (-((u / 0.13).powi(2) + ((v - 0.9) / 0.1).powi(2))).exp() * intensity;
+                let fl = fast_exp(-((u / 0.13).powi(2) + ((v - 0.9) / 0.1).powi(2))) * intensity;
                 self.paint(
                     k,
                     q + fl * 0.3,
@@ -585,7 +585,7 @@ impl LanternLake {
             for x in x0..=x1 {
                 let dx = (x as f32 + 0.5) * INV_S - cx;
                 let d = ((dx * dx + dy * dy).sqrt() - 0.3 * h).max(0.0);
-                let q = g * ((-d / e).exp() + 0.25 * (-d / (e * 2.5)).exp());
+                let q = g * (fast_exp(-d / e) + 0.25 * fast_exp(-d / (e * 2.5)));
                 let k = r * W + x;
                 self.r_buf[k] += q;
                 self.g_buf[k] += q * 0.5;
@@ -615,7 +615,7 @@ impl LanternLake {
     }
 
     pub fn render(&mut self, t: f32, cells: &mut [u8]) {
-        let breathe = 0.06 * (t * 0.5).sin() + 0.04 * (t * 1.7 + 1.0).sin();
+        let breathe = 0.06 * fast_sin(t * 0.5) + 0.04 * fast_sin(t * 1.7 + 1.0);
 
         for k in 0..S {
             let g = 1.0 + self.take[k] * breathe;
@@ -641,16 +641,16 @@ impl LanternLake {
             };
             let climb = f_v * a;
             let lean = climb * f_wd + climb * climb * 0.004;
-            let cx = sx + lean + f_sw * ((a * f_sf + f_ph).sin() - f_ph.sin());
+            let cx = sx + lean + f_sw * (fast_sin(a * f_sf + f_ph) - fast_sin(f_ph));
             let cy = WL + f_s * 0.5 + 0.6 - f_v * a;
             if cy < -2.0 * f_s - 2.0 {
                 continue;
             }
-            let mut intensity = (0.7 + 0.45 * f_s.min(1.0)) * (0.88 + 0.08 * (t * f_f1 + f_ph).sin() + 0.04 * (t * f_f2).sin());
+            let mut intensity = (0.7 + 0.45 * f_s.min(1.0)) * (0.88 + 0.08 * fast_sin(t * f_f1 + f_ph) + 0.04 * fast_sin(t * f_f2));
             let mut alpha = 1.0f32;
             if !f_out {
                 let end = smooth(f_life - 4.0, f_life, a);
-                intensity *= 1.0 - 0.55 * end * (0.6 + 0.4 * (a * 11.0 + f_ph).sin());
+                intensity *= 1.0 - 0.55 * end * (0.6 + 0.4 * fast_sin(a * 11.0 + f_ph));
                 alpha = 1.0 - end;
             }
             if alpha <= 0.01 {
@@ -664,12 +664,23 @@ impl LanternLake {
 
         for &(x, r, ph) in &self.shore_lights {
             let k = r * W + x;
-            let q = 0.9 + 0.15 * (t * 3.1 + ph).sin() + 0.1 * (t * 7.3 + ph * 2.0).sin();
+            let q = 0.9 + 0.15 * fast_sin(t * 3.1 + ph) + 0.1 * fast_sin(t * 7.3 + ph * 2.0);
             self.r_buf[k] = q;
             self.g_buf[k] = q * 0.62;
             self.b_buf[k] = q * 0.24;
             self.fl_buf[k] = 0.2;
         }
+
+        let t005 = t * 0.05;
+        let t035 = t * 0.35;
+        let t16 = t * 1.6;
+        let t004 = t * 0.04;
+        let t030 = t * 0.3;
+        let t010 = t * 0.1;
+        let t055 = t * 0.55;
+        let t140 = t * 1.4;
+        let t003 = t * 0.03;
+        let t025 = t * 0.25;
 
         for r in WL_R..H {
             let y = (r as f32 + 0.5) * INV_S;
@@ -681,13 +692,24 @@ impl LanternLake {
             let r2 = (ry - 2).max(0) as usize * W;
             let fade = smooth(104.0, 93.0, y);
             let rx = self.road_x[r];
-            let rw = self.road_w[r];
+            let inv_rw = 1.0 / self.road_w[r];
             let ra = self.road_a[r];
+            let gap_r = self.gap[r] != 0;
+            let dw_exp = if dw < 10.0 { fast_exp(-dw / 4.0) * 0.8 } else { 0.0 };
+            let row_off = r * W;
+            let y_055 = y * 0.55 - t035;
+            let y_13_t16 = y * 1.3 + t16;
+            let y_075 = y * 0.75 - t030;
+            let y_09 = y * 0.9 - t055;
+            let y_13_t14 = y * 1.3 - t140;
+            let y_11 = y * 1.1 - t025;
+            let sx_amp = 0.45 + dw * 0.075;
+
             for x in 0..W {
-                let k = r * W + x;
+                let k = row_off + x;
                 let xf = (x as f32 + 0.5) * INV_S;
-                let wave = noise_p(xf * 0.04 + t * 0.05, y * 0.55 - t * 0.35, 0);
-                let sx = (xf + (0.45 + dw * 0.075) * (y * 1.3 + t * 1.6 + wave * 4.0).sin()) * SCALE - 0.5;
+                let wave = noise(xf * 0.04 + t005, y_055);
+                let sx = (xf + sx_amp * fast_sin(y_13_t16 + wave * 4.0)) * SCALE - 0.5;
                 let ixf = sx.floor();
                 let fx = sx - ixf;
                 let ix = (ixf as i32).clamp(0, W as i32 - 2) as usize;
@@ -695,9 +717,9 @@ impl LanternLake {
                 let a1 = r1 + ix;
                 let a2 = r2 + ix;
                 let sky = self.mat[a0] != TREE;
-                let streak = smooth(0.25, 0.75, noise_p(xf * 0.035 + t * 0.04, y * 0.75 - t * 0.3, 0));
+                let streak = smooth(0.25, 0.75, noise(xf * 0.035 + t004, y_075));
                 let mut kr = 0.9 * (0.5 + 0.5 * streak) * (0.85 + 0.25 * wave) * deep;
-                if self.gap[r] != 0 && wave < 0.45 {
+                if gap_r && wave < 0.45 {
                     kr *= 0.2;
                 }
                 let gx = 1.0 - fx;
@@ -706,10 +728,10 @@ impl LanternLake {
                 let mut cb = ((self.b_buf[a0] * gx + self.b_buf[a0 + 1] * fx) * 0.5 + (self.b_buf[a1] * gx + self.b_buf[a1 + 1] * fx) * 0.3 + (self.b_buf[a2] * gx + self.b_buf[a2 + 1] * fx) * 0.2) * kr + 0.028;
 
                 let mut g = 0.0f32;
-                let qx = (xf - rx) / rw;
+                let qx = (xf - rx) * inv_rw;
                 if qx > -2.2 && qx < 2.2 {
-                    let dash = smooth(0.42, 0.72, noise_p(xf * 0.11 + t * 0.1, y * 0.9 - t * 0.55, 0));
-                    g = ra * (-qx * qx).exp() * (0.3 + 0.7 * dash) * if self.gap[r] != 0 { 0.55 } else { 1.0 };
+                    let dash = smooth(0.42, 0.72, noise(xf * 0.11 + t010, y_09));
+                    g = ra * fast_exp(-qx * qx) * (0.3 + 0.7 * dash) * if gap_r { 0.55 } else { 1.0 };
                 }
                 if dw < 10.0 {
                     for &(lx, _, ph) in &self.shore_lights {
@@ -717,7 +739,7 @@ impl LanternLake {
                         if d > 3.0 || d < -3.0 {
                             continue;
                         }
-                        g += (-d * d * 1.5).exp() * (-dw / 4.0).exp() * smooth(0.35, 0.7, noise_p(xf * 0.6 + ph, y * 1.3 - t * 1.4, 0)) * 0.8;
+                        g += fast_exp(-d * d * 1.5) * dw_exp * smooth(0.35, 0.7, noise(xf * 0.6 + ph, y_13_t14));
                     }
                 }
                 if g > 0.0 {
@@ -727,7 +749,7 @@ impl LanternLake {
                     cb = cb * keep + g * 0.2;
                 }
                 if g < 0.2 {
-                    let sheen = smooth(0.6, 0.85, noise_p(xf * 0.07 + t * 0.03, y * 1.1 - t * 0.25, 0)) * 0.12 * (1.0 - g * 5.0) * deep;
+                    let sheen = smooth(0.6, 0.85, noise(xf * 0.07 + t003, y_11)) * 0.12 * (1.0 - g * 5.0) * deep;
                     cr += sheen * 0.3;
                     cg += sheen * 0.48;
                     cb += sheen;
@@ -740,9 +762,9 @@ impl LanternLake {
         }
 
         let tc = t.rem_euclid(CYCLE);
-        let bob = |at: f32| 0.3 * (at * 1.3).sin();
+        let bob = |at: f32| 0.3 * fast_sin(at * 1.3);
         let hold_y = BW - 14.1 * SC - HELD / 2.0;
-        let flick = |m: i32| 1.1 + 0.05 * (t * 4.7 + m as f32 * 2.1).sin() + 0.03 * (t * 11.3 + m as f32 * 5.3).sin();
+        let flick = |m: i32| 1.1 + 0.05 * fast_sin(t * 4.7 + m as f32 * 2.1) + 0.03 * fast_sin(t * 11.3 + m as f32 * 5.3);
         let n = (t / CYCLE).floor() as i32;
         let mine = flick(if tc < LET_GO { n } else { n + 1 });
 
@@ -774,17 +796,17 @@ impl LanternLake {
             if age < 0.0 {
                 continue;
             }
-            let y = hold_y + bob(tr) - 2.8 * (age - 1.5 * (1.0 - (-age / 1.5).exp()));
+            let y = hold_y + bob(tr) - 2.8 * (age - 1.5 * (1.0 - fast_exp(-age / 1.5)));
             if y < -3.0 * HELD {
                 continue;
             }
-            flights[nf] = (FX + 0.3 * age + 1.2 * (age * 0.35).sin(), y, flick(m));
+            flights[nf] = (FX + 0.3 * age + 1.2 * fast_sin(age * 0.35), y, flick(m));
             nf += 1;
         }
 
         let bow_x = BX + 11.2 * SC;
         let bow_y = BW - (gunwale(11.2) + 1.2) * SC;
-        let lamp = 1.2 + 0.04 * (t * 5.3).sin() + 0.03 * (t * 12.7).sin();
+        let lamp = 1.2 + 0.04 * fast_sin(t * 5.3) + 0.03 * fast_sin(t * 12.7);
 
         let mut lights: [(f32, f32, f32, f32); 5] = [(0.0, 0.0, 0.0, 0.0); 5];
         let mut nl = 0usize;
@@ -798,13 +820,14 @@ impl LanternLake {
         for i in 0..nf {
             let (fx, fy, l) = flights[i];
             self.draw_halo(fx, fy, HELD, 0.2 * l, H);
-            lights[nl] = (fx, fy + HELD / 2.0, l * (-(hold_y - fy).max(0.0) / 8.0).exp(), 1.0);
+            lights[nl] = (fx, fy + HELD / 2.0, l * fast_exp(-(hold_y - fy).max(0.0) / 8.0), 1.0);
             nl += 1;
         }
         if ha > 0.0 {
             self.draw_halo(FX, hy, HELD, 0.2 * ha * mine, H);
         }
 
+        let t13 = t * 1.3;
         for li in 0..nl {
             let (lx, _, q, sz) = lights[li];
             if q < 0.003 {
@@ -813,21 +836,30 @@ impl LanternLake {
             let r_start = ((BW - 9.0 * SC) * SCALE).floor().max(0.0) as usize;
             let x_start = ((lx - 34.0 * sz) * SCALE).floor().max(0.0) as usize;
             let x_end = ((lx + 34.0 * sz) * SCALE).ceil().min(W as f32) as usize;
+            let inv_dx_div = 1.0 / (16.0 * SC * 0.8 * sz);
+            let inv_w_base = 0.5 + 0.5 * sz;
+            let inv_16sz = 1.0 / (16.0 * sz);
             for r in r_start..H {
                 let y = (r as f32 + 0.5) * INV_S;
                 let dw = y - BW;
+                let dy_div = if dw < 0.0 { 2.6 } else { 3.6 } * SC * sz;
+                let dw_term = (dw / dy_div) * (dw / dy_div);
+                let dw_pos = dw.max(0.0);
+                let inv_w = 1.0 / ((1.4 + 0.2 * dw_pos) * inv_w_base);
+                let dw_exp_l = if dw > -1.0 { fast_exp(-dw_pos * inv_16sz) * 1.1 } else { 0.0 };
+                let y_12 = y * 1.2 - t13;
+                let row_off = r * W;
                 for x in x_start..x_end {
-                    let k = r * W + x;
+                    let k = row_off + x;
                     let xf = (x as f32 + 0.5) * INV_S;
                     let dx = xf - lx;
-                    let dy_div = if dw < 0.0 { 2.6 } else { 3.6 } * SC * sz;
-                    let mut g = (-((dx / (16.0 * SC * 0.8 * sz)).powi(2) + (dw / dy_div).powi(2)).sqrt()).exp() * 0.5;
+                    let dx_n = dx * inv_dx_div;
+                    let mut g = fast_exp(-(dx_n * dx_n + dw_term).sqrt()) * 0.5;
                     if dw > -1.0 {
-                        let w = (1.4 + 0.2 * dw.max(0.0)) * (0.5 + 0.5 * sz);
-                        g += (-(dx / w).powi(2)).exp()
-                            * (-dw.max(0.0) / (16.0 * sz)).exp()
-                            * smooth(0.4, 0.72, noise_p(xf * 0.45 + 3.0, y * 1.2 - t * 1.3, 0))
-                            * 1.1;
+                        let dwn = dx * inv_w;
+                        g += fast_exp(-dwn * dwn)
+                            * dw_exp_l
+                            * smooth(0.4, 0.72, noise(xf * 0.45 + 3.0, y_12));
                     }
                     g *= q;
                     let keep = 1.0 - (g * 4.0).min(0.9);
@@ -874,9 +906,9 @@ impl LanternLake {
                             || ni >= self.box_w as i32
                             || nj >= self.box_h as i32
                             || self.shape[(nj as usize) * self.box_w + (ni as usize)] == 0;
-                        g += lq * if open { 0.95 } else { 0.05 } * (-d / (6.0 * SC)).exp();
+                        g += lq * if open { 0.95 } else { 0.05 } * fast_exp(-d / (6.0 * SC));
                     } else {
-                        g += lq * if top { 0.6 * (-dx.abs() / (11.0 * SC)).exp() } else { 0.02 };
+                        g += lq * if top { 0.6 * fast_exp(-dx.abs() / (11.0 * SC)) } else { 0.02 };
                     }
                 }
                 self.r_buf[k] = 0.01 + g;
@@ -913,23 +945,25 @@ impl LanternLake {
                     x0 = if x0 < 108.0 { x0 - 32.0 } else { x0 + 32.0 };
                 }
             }
-            let cx = x0 + c_wd * a + c_sw * ((a * c_sf + c_ph).sin() - c_ph.sin());
+            let cx = x0 + c_wd * a + c_sw * (fast_sin(a * c_sf + c_ph) - fast_sin(c_ph));
             let cy = 100.0 + 2.5 * c_s - c_v * a;
-            let intensity = 1.15 + 0.05 * (t * 3.3 + c_ph).sin() + 0.03 * (t * 8.1 + c_i as f32).sin();
+            let intensity = 1.15 + 0.05 * fast_sin(t * 3.3 + c_ph) + 0.03 * fast_sin(t * 8.1 + c_i as f32);
             self.draw_halo(cx, cy, c_s, 0.1 * intensity, H);
             self.draw_lantern(cx, cy, c_s, intensity, 1.0, H, false);
         }
 
         for r in 0..H {
+            let row_off = r * W;
+            let bayer_row = (r & 3) * 4;
             for x in 0..W {
-                let k = r * W + x;
+                let k = row_off + x;
                 let cr = self.r_buf[k];
                 let cg = self.g_buf[k];
                 let cb = self.b_buf[k];
                 let floor = self.fl_buf[k];
                 let peak = cr.max(cg).max(cb).max(1e-4);
-                let level = clamp01(floor + (1.0 - floor) * peak.powf(0.85) * 0.95);
-                let dither = BAYER[(r & 3) * 4 + (x & 3)];
+                let level = clamp01(floor + (1.0 - floor) * fast_pow085(peak) * 0.95);
+                let dither = BAYER[bayer_row + (x & 3)];
                 if k < S && self.far[k] != 0 && floor < 0.05 && cb >= cr {
                     let step = (level * 3.0 + dither).round().clamp(0.0, 3.0) as usize;
                     let off = k * 4;
@@ -948,12 +982,12 @@ impl LanternLake {
                     }
                     continue;
                 }
-                write_halftone_cell(cells, k, r, x, cr, cg, cb, level, dither, &self.lut, &PALETTE);
+                write_halftone_cell_peak(cells, k, cr, cg, cb, peak, level, dither, &self.lut);
             }
         }
 
         for &(k, ph, rate, b) in &self.stars {
-            let s = b * (0.7 + 0.3 * (t * rate + ph).sin());
+            let s = b * (0.7 + 0.3 * fast_sin(t * rate + ph));
             if s < 0.3 || self.r_buf[k].max(self.g_buf[k]).max(self.b_buf[k]) > 0.4 {
                 continue;
             }

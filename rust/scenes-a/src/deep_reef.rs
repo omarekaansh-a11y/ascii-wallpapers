@@ -1,4 +1,7 @@
-use crate::common::{clamp01, fbm, hash, mix, noise, smooth, PaletteLut, H, INV_S, N, SCALE, W};
+use crate::common::{
+    clamp01, fast_exp_neg, fast_pow085, fast_sin, fbm, hash, mix, noise, noise2, smooth,
+    PaletteLut, H, INV_S, N, SCALE, W,
+};
 
 const PALETTE: [[u8; 3]; 29] = [
     [0x11, 0x4a, 0x66], [0x16, 0x5c, 0x78], [0x1d, 0x70, 0x8a], [0x27, 0x86, 0x9b],
@@ -114,6 +117,14 @@ pub struct DeepReef {
     cb: Vec<f32>,
     floor: Vec<f32>,
     rays: Vec<f32>,
+    depth_fade: [f32; H],
+    surf_lit: [f32; H],
+    surf_inv_dist: [f32; H],
+    surf_q: [f32; H],
+    surf_dy36: [f32; H],
+    surf_dy70: [f32; H],
+    caus_base_u1: Vec<f32>,
+    caus_base_u2: Vec<f32>,
 }
 
 impl DeepReef {
@@ -433,6 +444,37 @@ impl DeepReef {
             });
         }
 
+        let mut depth_fade = [0.0f32; H];
+        let mut surf_lit = [0.0f32; H];
+        let mut surf_inv_dist = [0.0f32; H];
+        let mut surf_q = [0.0f32; H];
+        let mut surf_dy36 = [0.0f32; H];
+        let mut surf_dy70 = [0.0f32; H];
+        for r in 0..H {
+            let y = (r as f32 + 0.5) * INV_S;
+            depth_fade[r] = (-y / 30.0).exp() * smooth(0.0, 14.0, y + 6.0);
+            if y < SURF + 6.0 {
+                let dist = SURF + 7.0 - y;
+                surf_inv_dist[r] = 1.0 / dist;
+                surf_q[r] = 30.0 / dist;
+                surf_lit[r] = smooth(SURF + 6.0, 0.0, y).powf(1.3);
+                surf_dy36[r] = ((y - 6.0) / 3.6).powi(2);
+                surf_dy70[r] = ((y - 6.0) / 7.0).powi(2);
+            }
+        }
+        let mut caus_base_u1 = vec![0.0f32; 36 * W];
+        let mut caus_base_u2 = vec![0.0f32; 36 * W];
+        for r in 0..36 {
+            let y = (r as f32 + 0.5) * INV_S;
+            let inv_d = 1.0 / (SURF + 7.0 - y);
+            for x in 0..W {
+                let lx = (x as f32 + 0.5) * INV_S;
+                let base = (lx - 100.0) * inv_d;
+                caus_base_u1[r * W + x] = base * 1.6;
+                caus_base_u2[r * W + x] = base * 1.2 + 31.0;
+            }
+        }
+
         Self {
             lut: PaletteLut::new(&PALETTE),
             caus,
@@ -457,120 +499,145 @@ impl DeepReef {
             cb: vec![0.0; N],
             floor: vec![0.0; N],
             rays: vec![0.0; RAYS],
+            depth_fade,
+            surf_lit,
+            surf_inv_dist,
+            surf_q,
+            surf_dy36,
+            surf_dy70,
+            caus_base_u1,
+            caus_base_u2,
         }
     }
 
     #[inline(always)]
     fn caus_at(&self, u: f32, v: f32) -> f32 {
-        let u = u.rem_euclid(CT as f32);
-        let v = v.rem_euclid(CT as f32);
-        let x0 = (u as usize) % CT;
-        let y0 = (v as usize) % CT;
-        let ax = u - x0 as f32;
-        let ay = v - y0 as f32;
-        let x1 = (x0 + 1) % CT;
-        let y1 = (y0 + 1) % CT;
-        let a = self.caus[y0 * CT + x0];
-        let b = self.caus[y0 * CT + x1];
-        let c = self.caus[y1 * CT + x0];
-        let d = self.caus[y1 * CT + x1];
-        a + (b - a) * ax + (c - a) * ay + (a - b - c + d) * ax * ay
+        let uf = u.floor();
+        let vf = v.floor();
+        let ax = u - uf;
+        let ay = v - vf;
+        let x0 = (uf as i32 as usize) & (CT - 1);
+        let y0 = (vf as i32 as usize) & (CT - 1);
+        let x1 = (x0 + 1) & (CT - 1);
+        let y1 = (y0 + 1) & (CT - 1);
+        unsafe {
+            let r0 = y0 * CT;
+            let r1 = y1 * CT;
+            let a = *self.caus.get_unchecked(r0 + x0);
+            let b = *self.caus.get_unchecked(r0 + x1);
+            let c = *self.caus.get_unchecked(r1 + x0);
+            let d = *self.caus.get_unchecked(r1 + x1);
+            a + (b - a) * ax + (c - a) * ay + (a - b - c + d) * ax * ay
+        }
     }
 
     pub fn render(&mut self, t: f32, cells: &mut [u8]) {
         for u in 0..RAYS {
             let uf = u as f32;
             let s = smooth(0.5, 0.62, fbm(uf * 0.06 + t * 0.025, 3.3, 3)).powf(1.2);
-            let shimmer = 0.6 + 0.4 * noise(uf * 0.18 - t * 0.7, t * 0.3);
+            let shimmer = 0.6 + 0.4 * noise2(uf * 0.18 - t * 0.7, t * 0.3);
             let q = (uf - RAY0 as f32) / 60.0;
-            self.rays[u] = s * shimmer * (0.35 + 0.65 * (-q * q).exp());
+            self.rays[u] = s * shimmer * (0.35 + 0.65 * fast_exp_neg(q * q));
         }
         let cx0 = t * 0.9;
         let cy0 = t * 0.35;
         let cx1 = -t * 0.6 + 21.0;
         let cy1 = t * 0.5 + 9.0;
-        let hx = SUNX + 1.6 * (t * 0.6).sin() + 0.8 * (t * 1.7 + 1.0).sin();
+        let hx = SUNX + 1.6 * fast_sin(t * 0.6) + 0.8 * fast_sin(t * 1.7 + 1.0);
+        let t16 = t * 1.6;
+        let t08 = t * 0.8;
+        let t11 = t * 1.1;
+        let t06 = t * 0.6;
 
         for r in 0..H {
             let y = (r as f32 + 0.5) * INV_S;
-            let depth_fade = (-y / 30.0).exp() * smooth(0.0, 14.0, y + 6.0);
+            let depth_fade = self.depth_fade[r];
+            let is_surf = y < SURF + 6.0;
+            let lit = self.surf_lit[r];
+            let q_base = self.surf_q[r];
+            let v1 = q_base * 6.0 + t08;
+            let v2 = q_base * 4.5 - t06 + 17.0;
+            let dy36 = self.surf_dy36[r];
+            let dy70 = self.surf_dy70[r];
             for x in 0..W {
                 let k = r * W + x;
-                let lx = (x as f32 + 0.5) * INV_S;
-                let mut rr = self.br[k];
-                let mut gg = self.bg[k];
-                let mut bb = self.bb[k];
-                let m = self.mat[k];
-                let ray = self.rays[self.ray_at[k] as usize] * depth_fade;
-                if m == NONE {
-                    if y < SURF + 6.0 {
-                        let dist = SURF + 7.0 - y;
-                        let q = 30.0 / dist;
-                        let a = self.caus_at(((lx - 100.0) / dist) * 1.6 + t * 1.6, q * 6.0 + t * 0.8);
-                        let b2 = self.caus_at(((lx - 100.0) / dist) * 1.2 - t * 1.1 + 31.0, q * 4.5 - t * 0.6 + 17.0);
-                        let lit = smooth(SURF + 6.0, 0.0, y).powf(1.3);
-                        let c = a.max(b2).powf(1.6);
-                        let nq = (lx - hx) / 34.0;
-                        let near = (-nq * nq).exp();
-                        let dim = 1.0 - lit * 0.7 * (1.0 - c);
-                        rr *= dim;
-                        gg *= dim;
-                        bb *= dim;
-                        let v = lit * c * (0.1 + 0.42 * near);
-                        let dx = lx - hx;
-                        let hot = (-((dx / 8.0).powi(2)) - (((y - 6.0) / 3.6).powi(2))).exp() * (1.0 + 0.3 * c);
-                        let halo = (-((dx / 15.0).powi(2)) - (((y - 6.0) / 7.0).powi(2))).exp() * 0.3 * (0.6 + 0.6 * c);
-                        rr += 0.55 * v + 0.9 * hot + 0.35 * halo;
-                        gg += 0.85 * v + 1.0 * hot + 0.6 * halo;
-                        bb += 0.8 * v + 0.97 * hot + 0.58 * halo;
-                    }
-                    rr += 0.42 * ray;
-                    gg += 0.86 * ray;
-                    bb += 0.78 * ray;
-                    self.floor[k] = 0.0;
-                } else {
-                    let f = self.fog[k];
-                    if self.cw[k] > 0.0 {
-                        let c = self.caus_at(self.cu[k] + cx0, self.cv[k] + cy0).min(1.0) * 0.6
-                            + self.caus_at(self.cu[k] * 0.8 + cx1, self.cv[k] * 0.8 + cy1) * 0.6;
-                        let s = self.cw[k] * c * c * (1.0 - f) * (0.6 + 0.6 * ray + 0.3 * depth_fade);
-                        if m == SAND {
-                            rr += 0.62 * s;
-                            gg += 0.66 * s;
-                            bb += 0.5 * s;
-                        } else {
-                            rr += 0.55 * s;
-                            gg += 0.72 * s;
-                            bb += 0.62 * s;
+                unsafe {
+                    let mut rr = *self.br.get_unchecked(k);
+                    let mut gg = *self.bg.get_unchecked(k);
+                    let mut bb = *self.bb.get_unchecked(k);
+                    let m = *self.mat.get_unchecked(k);
+                    let ray = *self.rays.get_unchecked(*self.ray_at.get_unchecked(k) as usize) * depth_fade;
+                    if m == NONE {
+                        if is_surf {
+                            let lx = (x as f32 + 0.5) * INV_S;
+                            let a = self.caus_at(*self.caus_base_u1.get_unchecked(k) + t16, v1);
+                            let b2 = self.caus_at(*self.caus_base_u2.get_unchecked(k) - t11, v2);
+                            let c = a.max(b2).powf(1.6);
+                            let dx = lx - hx;
+                            let nq = dx * (1.0 / 34.0);
+                            let near = fast_exp_neg(nq * nq);
+                            let dim = 1.0 - lit * 0.7 * (1.0 - c);
+                            rr *= dim;
+                            gg *= dim;
+                            bb *= dim;
+                            let v = lit * c * (0.1 + 0.42 * near);
+                            let hot = fast_exp_neg(dx * dx * (1.0 / 64.0) + dy36) * (1.0 + 0.3 * c);
+                            let halo = fast_exp_neg(dx * dx * (1.0 / 225.0) + dy70) * 0.3 * (0.6 + 0.6 * c);
+                            rr += 0.55 * v + 0.9 * hot + 0.35 * halo;
+                            gg += 0.85 * v + 1.0 * hot + 0.6 * halo;
+                            bb += 0.8 * v + 0.97 * hot + 0.58 * halo;
                         }
+                        rr += 0.42 * ray;
+                        gg += 0.86 * ray;
+                        bb += 0.78 * ray;
+                        *self.floor.get_unchecked_mut(k) = 0.0;
+                    } else {
+                        let f = *self.fog.get_unchecked(k);
+                        let cw = *self.cw.get_unchecked(k);
+                        if cw > 0.0 {
+                            let cu = *self.cu.get_unchecked(k);
+                            let cv = *self.cv.get_unchecked(k);
+                            let c = self.caus_at(cu + cx0, cv + cy0).min(1.0) * 0.6
+                                + self.caus_at(cu * 0.8 + cx1, cv * 0.8 + cy1) * 0.6;
+                            let s = cw * c * c * (1.0 - f) * (0.6 + 0.6 * ray + 0.3 * depth_fade);
+                            if m == SAND {
+                                rr += 0.62 * s;
+                                gg += 0.66 * s;
+                                bb += 0.5 * s;
+                            } else {
+                                rr += 0.55 * s;
+                                gg += 0.72 * s;
+                                bb += 0.62 * s;
+                            }
+                        }
+                        rr += 0.16 * ray * f;
+                        gg += 0.3 * ray * f;
+                        bb += 0.28 * ray * f;
+                        *self.floor.get_unchecked_mut(k) = 0.02;
                     }
-                    rr += 0.16 * ray * f;
-                    gg += 0.3 * ray * f;
-                    bb += 0.28 * ray * f;
-                    self.floor[k] = 0.02;
+                    *self.cr.get_unchecked_mut(k) = rr;
+                    *self.cg.get_unchecked_mut(k) = gg;
+                    *self.cb.get_unchecked_mut(k) = bb;
                 }
-                self.cr[k] = rr;
-                self.cg[k] = gg;
-                self.cb[k] = bb;
             }
         }
 
         for f in &self.fish {
             let s = t - f.a * 0.08;
-            let px_s = 95.0 + 24.0 * (0.11 * s + 0.4).sin();
-            let py_s = 44.0 + 8.0 * (0.17 * s + 2.2).sin();
-            let vx = 24.0 * 0.11 * (0.11 * s + 0.4).cos();
-            let vy = 8.0 * 0.17 * (0.17 * s + 2.2).cos();
+            let px_s = 95.0 + 24.0 * fast_sin(0.11 * s + 0.4);
+            let py_s = 44.0 + 8.0 * fast_sin(0.17 * s + 2.2);
+            let vx = 24.0 * 0.11 * fast_sin(0.11 * s + 0.4 + core::f32::consts::FRAC_PI_2);
+            let vy = 8.0 * 0.17 * fast_sin(0.17 * s + 2.2 + core::f32::consts::FRAC_PI_2);
             let th = vy.atan2(vx);
             let ct = th.cos();
             let st = th.sin();
-            let wob = (t * 1.3 * f.sp + f.ph).sin();
+            let wob = fast_sin(t * 1.3 * f.sp + f.ph);
             let px = px_s + f.a * ct - f.b * st + wob * 0.6;
-            let py = py_s + f.a * st + f.b * ct + (t * f.sp + f.ph).cos() * 0.4;
+            let py = py_s + f.a * st + f.b * ct + fast_sin(t * f.sp + f.ph + core::f32::consts::FRAC_PI_2) * 0.4;
             let h = th + 0.15 * wob;
             let dx = h.cos();
             let dy = h.sin();
-            let flash = smooth(0.72, 0.97, (th * 1.6 + f.a * 0.35 + f.b * 0.4 - t * 0.5 + 0.6).sin().abs());
+            let flash = smooth(0.72, 0.97, fast_sin(th * 1.6 + f.a * 0.35 + f.b * 0.4 - t * 0.5 + 0.6).abs());
             let r0 = mix(0.008, 0.85, flash);
             let g0 = mix(0.018, 0.97, flash);
             let b0 = mix(0.026, 1.0, flash);
@@ -593,19 +660,20 @@ impl DeepReef {
             for r in (r_end..kp.base).rev() {
                 let s01 = (kp.base - r) as f32 / kp.len as f32;
                 let lean = side * 2.5 * kp.sz * s01 * s01;
-                let bend = (t * 0.55 + kp.ph - s01 * 4.2).sin() * 2.2 * kp.sz * s01.powf(1.2)
-                    + (t * 0.21 + kp.ph).sin() * 1.5 * s01
+                let bend = fast_sin(t * 0.55 + kp.ph - s01 * 4.2) * 2.2 * kp.sz * s01.powf(1.2)
+                    + fast_sin(t * 0.21 + kp.ph) * 1.5 * s01
                     + lean;
                 let x = kp.bx + bend;
                 let stem = 0.8 + 0.4 * kp.sz * (1.0 - s01);
                 let beat = s01 * (kp.len as f32 * INV_S) * 0.32 + kp.ph;
-                let lobe_l = beat.sin().max(0.0).powf(1.2) * kp.sz * 2.3 * (1.0 - 0.35 * s01);
-                let lobe_r = (-beat.sin()).max(0.0).powf(1.2) * kp.sz * 2.3 * (1.0 - 0.35 * s01);
-                let drag = (t * 0.55 + kp.ph - s01 * 4.2).cos() * 0.8 * kp.sz;
+                let bs = fast_sin(beat);
+                let lobe_l = bs.max(0.0).powf(1.2) * kp.sz * 2.3 * (1.0 - 0.35 * s01);
+                let lobe_r = (-bs).max(0.0).powf(1.2) * kp.sz * 2.3 * (1.0 - 0.35 * s01);
+                let drag = fast_sin(t * 0.55 + kp.ph - s01 * 4.2 + core::f32::consts::FRAC_PI_2) * 0.8 * kp.sz;
                 let x0 = x - stem - lobe_l + drag.min(0.0);
                 let x1 = x + stem + lobe_r + drag.max(0.0);
                 let xr = ((x * SCALE).round() as isize).clamp(0, (W - 1) as isize) as usize;
-                let ray = self.rays[self.ray_at[r * W + xr] as usize] * (-(r as f32 * INV_S) / 30.0).exp();
+                let ray = self.rays[self.ray_at[r * W + xr] as usize] * fast_exp_neg((r as f32 * INV_S) / 30.0);
                 let lit = smooth(0.3, 0.6, ray);
                 let xa = (x0 * SCALE).round() as isize;
                 let xb = (x1 * SCALE).round() as isize;
@@ -633,7 +701,7 @@ impl DeepReef {
             let span = b.y0 - SURF;
             let p = ((t * b.sp) / span + b.ph).rem_euclid(1.0);
             let y = b.y0 - p * span;
-            let x = b.x0 + (y * 0.35 + b.w).sin() * 1.2 + p * 3.0;
+            let x = b.x0 + fast_sin(y * 0.35 + b.w) * 1.2 + p * 3.0;
             let v = 0.55 + 0.45 * p;
             let xi = (x * SCALE).round() as isize;
             let ri = (y * SCALE).round() as isize;
@@ -646,7 +714,7 @@ impl DeepReef {
         }
 
         for s in &self.snow {
-            let x = (s.x + t * s.sp + 2.0 * (t * 0.3 + s.ph).sin()).rem_euclid(200.0);
+            let x = (s.x + t * s.sp + 2.0 * fast_sin(t * 0.3 + s.ph)).rem_euclid(200.0);
             let y = (s.y + t * s.sp * 0.4).rem_euclid(100.0);
             let xi = (x * SCALE).floor() as usize;
             let ri = (y * SCALE).floor() as usize;
@@ -661,12 +729,15 @@ impl DeepReef {
         for r in 0..H {
             for x in 0..W {
                 let k = r * W + x;
-                let rr = self.cr[k];
-                let gg = self.cg[k];
-                let bb = self.cb[k];
-                let peak = rr.max(gg).max(bb).max(1e-4);
-                let level = clamp01(self.floor[k] + (1.0 - self.floor[k]) * peak.powf(0.85) * 0.95);
-                self.lut.write_halftone(cells, k, r, x, rr, gg, bb, level, peak);
+                unsafe {
+                    let rr = *self.cr.get_unchecked(k);
+                    let gg = *self.cg.get_unchecked(k);
+                    let bb = *self.cb.get_unchecked(k);
+                    let fl = *self.floor.get_unchecked(k);
+                    let peak = rr.max(gg).max(bb).max(1e-4);
+                    let level = clamp01(fl + (1.0 - fl) * fast_pow085(peak) * 0.95);
+                    self.lut.write_halftone(cells, k, r, x, rr, gg, bb, level, peak);
+                }
             }
         }
     }

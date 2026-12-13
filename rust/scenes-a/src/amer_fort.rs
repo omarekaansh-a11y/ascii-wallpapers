@@ -1,4 +1,7 @@
-use crate::common::{clamp01, fbm, hash, mix, noise, smooth, PaletteLut, H, INV_S, N, SCALE, W};
+use crate::common::{
+    clamp01, fast_pow085, fast_sin, fbm, hash, mix, noise2, smooth, PaletteLut, H, INV_S, N,
+    SCALE, W,
+};
 
 const PALETTE: [[u8; 3]; 31] = [
     [0x0a, 0x12, 0x30], [0x10, 0x1a, 0x40], [0x16, 0x23, 0x4f], [0x1e, 0x2e, 0x62],
@@ -52,13 +55,57 @@ fn sky_h(x: f32) -> f32 {
     far_top(x).min(near_top(x))
 }
 
+struct StarCell {
+    k: usize,
+    r: usize,
+    x: usize,
+    cr: f32,
+    cg: f32,
+    cb: f32,
+    freq: f32,
+    phase: f32,
+    amp: f32,
+}
+
+struct LampCell {
+    k: usize,
+    r: usize,
+    x: usize,
+    cr: f32,
+    cg: f32,
+    cb: f32,
+    freq: f32,
+    phase: f32,
+    base: f32,
+    amp: f32,
+    floor: f32,
+}
+
+struct WaterCell {
+    k: usize,
+    r: usize,
+    x: usize,
+    lx: f32,
+    y: f32,
+    my: usize,
+    wob_amp: f32,
+    wob_phase: f32,
+    wob2_amp: f32,
+    keep_base: f32,
+    road_glint: f32,
+    cb_base: f32,
+    fade: f32,
+}
+
 pub struct AmerFort {
     lut: PaletteLut,
-    mat: Vec<u8>,
     br: Vec<f32>,
     bg: Vec<f32>,
     bb: Vec<f32>,
-    bird_map: Vec<f32>,
+    static_cells: Vec<u8>,
+    stars: Vec<StarCell>,
+    lamps: Vec<LampCell>,
+    water: Vec<WaterCell>,
 }
 
 impl AmerFort {
@@ -448,18 +495,152 @@ impl AmerFort {
             }
         }
 
+        let lut = PaletteLut::new(&PALETTE);
+        let mut static_cells = vec![255u8; N * 4];
+        let mut stars = Vec::new();
+        let mut lamps = Vec::new();
+        let mut water = Vec::new();
+
+        for r in 0..H {
+            let y = (r as f32 + 0.5) * INV_S;
+            for x in 0..W {
+                let k = r * W + x;
+                let lx = (x as f32 + 0.5) * INV_S;
+                let cr = br[k];
+                let cg = bg[k];
+                let cb = bb[k];
+                let m = mat[k];
+
+                if r < WATER || (r < ISLE_BASE && m != AIR) {
+                    let floor = if m == AIR {
+                        0.04
+                    } else if m == FAR || m == HILL {
+                        0.0
+                    } else if m == GARDEN {
+                        0.1
+                    } else {
+                        0.2
+                    };
+                    let peak = cr.max(cg).max(cb).max(1e-4);
+                    let level = clamp01(floor + (1.0 - floor) * fast_pow085(peak) * 0.95);
+                    lut.write_halftone(&mut static_cells, k, r, x, cr, cg, cb, level, peak);
+
+                    if m == AIR && y < 46.0 {
+                        let dmx = lx - MOON_X;
+                        let dmy = y - MOON_Y;
+                        if dmx * dmx + dmy * dmy > 64.0 && hash(x as i32, (r * 3 + 7) as i32) > 0.984 {
+                            stars.push(StarCell {
+                                k,
+                                r,
+                                x,
+                                cr,
+                                cg,
+                                cb,
+                                freq: 1.3 + hash(x as i32, r as i32) * 3.0,
+                                phase: hash(r as i32, x as i32) * 6.28,
+                                amp: smooth(46.0, 14.0, y),
+                            });
+                        }
+                    } else if m == LAMP {
+                        lamps.push(LampCell {
+                            k,
+                            r,
+                            x,
+                            cr,
+                            cg,
+                            cb,
+                            freq: 4.0,
+                            phase: lx * 1.7,
+                            base: 0.85,
+                            amp: 0.15,
+                            floor: 0.2,
+                        });
+                    } else if m == WINDOW && cr > 0.9 {
+                        lamps.push(LampCell {
+                            k,
+                            r,
+                            x,
+                            cr,
+                            cg,
+                            cb,
+                            freq: 2.5,
+                            phase: lx * 0.9 + y,
+                            base: 0.9,
+                            amp: 0.1,
+                            floor: 0.2,
+                        });
+                    }
+                } else {
+                    let below = r >= ISLE_BASE;
+                    let d = y - 62.0;
+                    let v = d / 38.0;
+                    let on_isle = below && r < ISLE_BASE + 8 && mat[(2 * ISLE_BASE - 1 - r) * W + x] != AIR;
+                    let my = if on_isle {
+                        2 * ISLE_BASE - 1 - r
+                    } else {
+                        (2 * WATER).saturating_sub(1 + r)
+                    };
+                    let hug = if !on_isle && r < ISLE_TOP && lx >= 54.0 && lx <= 100.0 {
+                        0.25
+                    } else {
+                        1.0
+                    };
+                    let q = (lx - MOON_X) / (2.0 + d * 0.25);
+                    water.push(WaterCell {
+                        k,
+                        r,
+                        x,
+                        lx,
+                        y,
+                        my,
+                        wob_amp: 0.5 + 0.06 * d,
+                        wob_phase: y * 1.25 + 1.7 * noise2(lx * 0.05, y * 0.3),
+                        wob2_amp: 0.6 * (1.0 + 0.05 * d),
+                        keep_base: (if on_isle { 0.45 } else { 0.55 - 0.2 * v }) * hug,
+                        road_glint: (-q * q).exp() * 0.6,
+                        cb_base: 0.06 - 0.02 * v,
+                        fade: smooth(100.0, 82.0, y),
+                    });
+                }
+            }
+        }
+
         Self {
-            lut: PaletteLut::new(&PALETTE),
-            mat,
+            lut,
             br,
             bg,
             bb,
-            bird_map: vec![0.0; WATER * W],
+            static_cells,
+            stars,
+            lamps,
+            water,
         }
     }
 
     pub fn render(&mut self, t: f32, cells: &mut [u8]) {
-        self.bird_map.fill(0.0);
+        cells.copy_from_slice(&self.static_cells);
+
+        for st in &self.stars {
+            let tw = 0.55 + 0.45 * fast_sin(t * st.freq + st.phase);
+            let s = (0.45 + 0.55 * tw) * st.amp;
+            let cr = st.cr.max(s * 0.9);
+            let cg = st.cg.max(s * 0.93);
+            let cb = st.cb.max(s);
+            let peak = cr.max(cg).max(cb).max(1e-4);
+            let level = clamp01(0.04 + 0.96 * fast_pow085(peak) * 0.95);
+            self.lut.write_halftone(cells, st.k, st.r, st.x, cr, cg, cb, level, peak);
+        }
+
+        for lm in &self.lamps {
+            let f = lm.base + lm.amp * fast_sin(t * lm.freq + lm.phase);
+            let cr = lm.cr * f;
+            let cg = lm.cg * f;
+            let cb = lm.cb * f;
+            let peak = cr.max(cg).max(cb).max(1e-4);
+            let level = clamp01(lm.floor + (1.0 - lm.floor) * fast_pow085(peak) * 0.95);
+            self.lut.write_halftone(cells, lm.k, lm.r, lm.x, cr, cg, cb, level, peak);
+        }
+
         let birds: [(f32, f32, f32, f32); 5] = [
             (20.0, 18.0, 6.0, 9.0),
             (70.0, 12.0, 4.5, 7.0),
@@ -470,104 +651,67 @@ impl AmerFort {
         let span = 230.0f32;
         for &(bx0, by0, sp, fl) in &birds {
             let bx = (((bx0 + sp * t).rem_euclid(span) - 15.0) * SCALE).round() as i32;
-            let by = ((by0 + 2.0 * (t * 0.7 + bx0).sin()) * SCALE).round() as i32;
-            let up = if (t * fl + bx0).sin() > 0.0 { 1 } else { 0 };
+            let by = ((by0 + 2.0 * fast_sin(t * 0.7 + bx0)) * SCALE).round() as i32;
+            let up = if fast_sin(t * fl + bx0) > 0.0 { 1 } else { 0 };
             let offsets = [(0, 0), (-1, -up), (1, -up), (-2, up - 1), (2, up - 1)];
             for (dx, dy) in offsets {
                 let x = bx + dx;
                 let r = by + dy;
                 if x >= 0 && x < W as i32 && r >= 0 && r < WATER as i32 {
-                    self.bird_map[r as usize * W + x as usize] = if dx == 0 { 1.0 } else { 0.8 };
+                    let b = if dx == 0 { 1.0 } else { 0.8 };
+                    let cr = 0.55 * b;
+                    let cg = 0.4 * b;
+                    let cb = 0.3 * b;
+                    let peak = cr;
+                    let level = clamp01(0.04 + 0.96 * fast_pow085(peak) * 0.95);
+                    self.lut.write_halftone(
+                        cells,
+                        r as usize * W + x as usize,
+                        r as usize,
+                        x as usize,
+                        cr,
+                        cg,
+                        cb,
+                        level,
+                        peak,
+                    );
                 }
             }
         }
 
-        for r in 0..H {
-            let y = (r as f32 + 0.5) * INV_S;
-            for x in 0..W {
-                let k = r * W + x;
-                let lx = (x as f32 + 0.5) * INV_S;
-                let mut cr = self.br[k];
-                let mut cg = self.bg[k];
-                let mut cb = self.bb[k];
-                let mut floor = 0.2f32;
-                let mut fade = 1.0f32;
-                let m = self.mat[k];
+        let t21 = t * 2.1;
+        let t01 = t * 0.1;
+        let t03 = t * 0.3;
+        let t005 = t * 0.05;
+        let t06 = t * 0.6;
+        let t02 = t * 0.2;
+        let t05 = t * 0.5;
+        let max_sx = (W as f32) - 1.001;
 
-                if r < WATER || (r < ISLE_BASE && m != AIR) {
-                    if m == AIR {
-                        floor = 0.04;
-                        let dmx = lx - MOON_X;
-                        let dmy = y - MOON_Y;
-                        if y < 46.0 && dmx * dmx + dmy * dmy > 64.0 && hash(x as i32, (r * 3 + 7) as i32) > 0.984 {
-                            let tw = 0.55 + 0.45 * (t * (1.3 + hash(x as i32, r as i32) * 3.0) + hash(r as i32, x as i32) * 6.28).sin();
-                            let s = (0.45 + 0.55 * tw) * smooth(46.0, 14.0, y);
-                            cr = cr.max(s * 0.9);
-                            cg = cg.max(s * 0.93);
-                            cb = cb.max(s);
-                        }
-                    } else if m == FAR || m == HILL {
-                        floor = 0.0;
-                    } else if m == GARDEN {
-                        floor = 0.1;
-                    } else if m == LAMP {
-                        let f = 0.85 + 0.15 * (t * 4.0 + lx * 1.7).sin();
-                        cr *= f;
-                        cg *= f;
-                        cb *= f;
-                    } else if m == WINDOW && self.br[k] > 0.9 {
-                        let f = 0.9 + 0.1 * (t * 2.5 + lx * 0.9 + y).sin();
-                        cr *= f;
-                        cg *= f;
-                        cb *= f;
-                    }
-                    if r < WATER {
-                        let b = self.bird_map[k];
-                        if b > 0.0 {
-                            cr = 0.55 * b;
-                            cg = 0.4 * b;
-                            cb = 0.3 * b;
-                        }
-                    }
-                } else {
-                    let below = r >= ISLE_BASE;
-                    let d = y - 62.0;
-                    let v = d / 38.0;
-                    let wob = (0.5 + 0.06 * d) * (y * 1.25 - t * 2.1 + 1.7 * noise(lx * 0.05, y * 0.3)).sin()
-                        + 0.6 * (noise(lx * 0.03 + t * 0.1, y * 0.5 - t * 0.3) - 0.5) * (1.0 + 0.05 * d);
-                    let on_isle = below && r < ISLE_BASE + 8 && self.mat[(2 * ISLE_BASE - 1 - r) * W + x] != AIR;
-                    let my = if on_isle {
-                        2 * ISLE_BASE - 1 - r
-                    } else {
-                        (2 * WATER).saturating_sub(1 + r)
-                    };
-                    let sx = ((lx + wob) * SCALE - 0.5).clamp(0.0, (W as f32) - 1.001);
-                    let ix = sx.floor() as usize;
-                    let fx = sx - ix as f32;
-                    let i0 = my * W + ix;
-                    let rr = self.br[i0] + (self.br[i0 + 1] - self.br[i0]) * fx;
-                    let rg = self.bg[i0] + (self.bg[i0 + 1] - self.bg[i0]) * fx;
-                    let rb = self.bb[i0] + (self.bb[i0 + 1] - self.bb[i0]) * fx;
-                    let streak = 0.15 + 0.85 * smooth(0.3, 0.7, noise(lx * 0.045 + t * 0.05, y * 0.8 - t * 0.6));
-                    let hug = if !on_isle && r < ISLE_TOP && lx >= 54.0 && lx <= 100.0 { 0.25 } else { 1.0 };
-                    let keep = (if on_isle { 0.45 } else { 0.55 - 0.2 * v }) * streak * hug;
-                    let under = 1.0 - (rr * keep * 4.0).min(1.0);
-                    cr = 0.01 * under + rr * keep;
-                    cg = 0.02 * under + rg * keep;
-                    cb = (0.06 - 0.02 * v) * under + rb * keep;
-                    let q = (lx - MOON_X) / (2.0 + d * 0.25);
-                    let road = (-q * q).exp();
-                    let glint = smooth(0.72, 0.9, noise(lx * 0.25 - t * 0.2, y * 1.1 + t * 0.5)) * road * 0.6;
-                    cr += glint * 0.9;
-                    cg += glint * 0.92;
-                    cb += glint;
-                    floor = 0.07;
-                    fade = smooth(100.0, 82.0, y);
-                }
-
+        for w in &self.water {
+            let wob = w.wob_amp * fast_sin(w.wob_phase - t21)
+                + w.wob2_amp * (noise2(w.lx * 0.03 + t01, w.y * 0.5 - t03) - 0.5);
+            let sx = ((w.lx + wob) * SCALE - 0.5).clamp(0.0, max_sx);
+            let ix = sx as usize;
+            let fx = sx - ix as f32;
+            let i0 = w.my * W + ix;
+            unsafe {
+                let rr = *self.br.get_unchecked(i0)
+                    + (*self.br.get_unchecked(i0 + 1) - *self.br.get_unchecked(i0)) * fx;
+                let rg = *self.bg.get_unchecked(i0)
+                    + (*self.bg.get_unchecked(i0 + 1) - *self.bg.get_unchecked(i0)) * fx;
+                let rb = *self.bb.get_unchecked(i0)
+                    + (*self.bb.get_unchecked(i0 + 1) - *self.bb.get_unchecked(i0)) * fx;
+                let streak = 0.15 + 0.85 * smooth(0.3, 0.7, noise2(w.lx * 0.045 + t005, w.y * 0.8 - t06));
+                let keep = w.keep_base * streak;
+                let under = 1.0 - (rr * keep * 4.0).min(1.0);
+                let glint = smooth(0.72, 0.9, noise2(w.lx * 0.25 - t02, w.y * 1.1 + t05)) * w.road_glint;
+                let cr = 0.01 * under + rr * keep + glint * 0.9;
+                let cg = 0.02 * under + rg * keep + glint * 0.92;
+                let cb = w.cb_base * under + rb * keep + glint;
                 let peak = cr.max(cg).max(cb).max(1e-4);
-                let level = clamp01(floor + (1.0 - floor) * peak.powf(0.85) * 0.95) * fade;
-                self.lut.write_halftone(cells, k, r, x, cr, cg, cb, level, peak);
+                let level = clamp01(0.07 + 0.93 * fast_pow085(peak) * 0.95) * w.fade;
+                self.lut.write_halftone(cells, w.k, w.r, w.x, cr, cg, cb, level, peak);
             }
         }
     }

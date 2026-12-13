@@ -1,6 +1,6 @@
 use crate::common::{
-    clamp01, fbm_p, hash, mix, noise_p, smooth, write_halftone_cell, PaletteLut, BAYER, H, INV_S,
-    N, SCALE, W,
+    clamp01, fast_exp, fast_pow110, fast_sin, fbm_p, hash, mix, noise, noise_p, smooth,
+    write_halftone_cell_peak, PaletteLut, BAYER, H, INV_S, N, SCALE, W,
 };
 
 const SHORE: f32 = 80.0;
@@ -79,10 +79,9 @@ pub struct KyotoDusk {
     floaters: Vec<(f32, f32, f32)>,
     dith: Vec<f32>,
     tone: [f32; 1025],
-    pr: Vec<f32>,
-    pg: Vec<f32>,
-    pb: Vec<f32>,
-    pmask: Vec<u8>,
+    bg_cells: Vec<u8>,
+    dyn_pixels: Vec<u32>,
+    west_x: [f32; W],
 }
 
 #[inline]
@@ -578,6 +577,37 @@ impl KyotoDusk {
             tone[i] = if v < 0.75 { v } else { 0.75 + 0.25 * (1.0 - (-(v - 0.75) * 4.0).exp()) };
         }
 
+        let mut west_x = [0.0f32; W];
+        for x in 0..W {
+            let xc = (x as f32 + 0.5) * INV_S;
+            west_x[x] = 0.6 + 0.4 * (-(xc - 80.0).abs() / 90.0).exp();
+        }
+
+        let mut bg_cells = vec![0u8; N * 4];
+        let mut dyn_pixels = Vec::with_capacity(N / 2);
+        for r in 0..H {
+            for x in 0..W {
+                let k = r * W + x;
+                let m = mat[k];
+                let is_dyn = m == POND
+                    || m == FLAME
+                    || (m == SKY && r >= C0_R && r < C1_R)
+                    || warmth[k] > 0.0
+                    || ((m == SKY || m == POND) && glow[k] > 0.0);
+                if is_dyn {
+                    dyn_pixels.push(k as u32);
+                } else {
+                    let cr = tone[((r_base[k] * 256.0) as usize).min(1024)];
+                    let cg = tone[((g_base[k] * 256.0) as usize).min(1024)];
+                    let cb = tone[((b_base[k] * 256.0) as usize).min(1024)];
+                    let fl = floor_a[k];
+                    let peak = cr.max(cg).max(cb).max(1e-4);
+                    let level = clamp01(fl + (1.0 - fl) * fast_pow110(peak) * 1.02);
+                    write_halftone_cell_peak(&mut bg_cells, k, cr, cg, cb, peak, level, dith[k], &lut);
+                }
+            }
+        }
+
         Self {
             lut,
             mat,
@@ -597,123 +627,135 @@ impl KyotoDusk {
             floaters,
             dith,
             tone,
-            pr: vec![0.0; N],
-            pg: vec![0.0; N],
-            pb: vec![0.0; N],
-            pmask: vec![0; N],
+            bg_cells,
+            dyn_pixels,
+            west_x,
         }
     }
 
     pub fn render(&mut self, t: f32, cells: &mut [u8]) {
-        let flick = 0.82 + 0.1 * (t * 7.3).sin() * (t * 3.1 + 1.0).sin() + 0.12 * (noise_p(t * 4.0, 3.3, 0) - 0.5) * 2.0;
+        let flick = 0.82
+            + 0.1 * fast_sin(t * 7.3) * fast_sin(t * 3.1 + 1.0)
+            + 0.12 * (noise(t * 4.0, 3.3) - 0.5) * 2.0;
         let cdrift = (t * 0.8 * SCALE).rem_euclid(CW as f32);
+        let cdrift_i = cdrift.floor() as usize;
+        let cdrift_f = cdrift - cdrift_i as f32;
 
-        self.pmask.fill(0);
+        cells.copy_from_slice(&self.bg_cells);
+
+        let t02 = t * 0.2;
+        let t08 = t * 0.8;
+        let t20 = t * 2.0;
+        let t06 = t * 0.6;
+
+        for &ku in &self.dyn_pixels {
+            let k = ku as usize;
+            let r = k / W;
+            let x = k - r * W;
+            let y = (r as f32 + 0.5) * INV_S;
+            let xc = (x as f32 + 0.5) * INV_S;
+            let m = self.mat[k];
+            let mut fl = self.floor_a[k];
+            let mut fade = 1.0f32;
+
+            let (mut cr, mut cg, mut cb) = if m == POND {
+                let depth = (y - SHORE) / (100.0 - SHORE);
+                let wob = fast_sin(y * 1.7 - t20 + fast_sin(xc * 0.13 + t06) * 1.4) * (0.05 + 0.8 * depth);
+                let sx = ((xc + wob) * SCALE - 0.5).round().clamp(0.0, (W - 1) as f32) as usize;
+                let w = noise(xc * 0.14 + t02, y * 1.1 - t08);
+                let sr_idx = ((SHORE - (y - SHORE) * 1.35 + (w - 0.5) * 3.0 * depth) * SCALE - 0.5)
+                    .round()
+                    .clamp(0.0, (SHORE_R - 1) as f32) as usize;
+                let j = sr_idx * W + sx;
+                let lit = mix(0.95, 0.6, smooth(SHORE + 1.0, SHORE + 6.0, y)) * (0.8 + 0.4 * w);
+                let mut r0 = self.rr[j] * lit * 0.9;
+                let mut g0 = self.rg[j] * lit * 0.92;
+                let mut b0 = self.rb[j] * lit + 0.03;
+                let glint = smooth(0.74, 0.95, w) * 0.06;
+                r0 += glint;
+                g0 += glint * 0.8;
+                b0 += glint;
+                let sl = fast_exp(-(xc - LX - 9.0 - (y - SHORE) * 0.25).abs() / (3.5 + depth * 3.0))
+                    * smooth(0.45, 0.8, w)
+                    * flick;
+                r0 += sl;
+                g0 += sl * 0.62;
+                b0 += sl * 0.25;
+                fade = smooth(102.0, 91.0, y);
+                (r0, g0, b0)
+            } else {
+                let mut r0 = self.r_base[k];
+                let mut g0 = self.g_base[k];
+                let mut b0 = self.b_base[k];
+                if m == SKY && r >= C0_R && r < C1_R {
+                    let ix = x + cdrift_i;
+                    let row_c = (r - C0_R) * CW;
+                    let i0 = row_c + (ix % CW);
+                    let i1 = row_c + ((ix + 1) % CW);
+                    let c = self.ccov[i0] + (self.ccov[i1] - self.ccov[i0]) * cdrift_f;
+                    if c > 0.01 {
+                        let l = self.clit[i0] + (self.clit[i1] - self.clit[i0]) * cdrift_f;
+                        let sun = l * (0.45 + 0.55 * smooth(C0, C1, y)) * self.west_x[x];
+                        let a = c * 0.85;
+                        r0 = mix(r0, mix(0.2, 1.0, sun), a);
+                        g0 = mix(g0, mix(0.12, 0.58, sun), a);
+                        b0 = mix(b0, mix(0.27, 0.5, sun), a);
+                    }
+                }
+                (r0, g0, b0)
+            };
+
+            let wm = self.warmth[k];
+            if wm > 0.0 {
+                let g = self.glow[k] * flick * wm;
+                cr += g;
+                cg += g * 0.58;
+                cb += g * 0.22;
+            } else if m == SKY || m == POND {
+                let g = self.glow[k] * flick * 0.6;
+                cr += g;
+                cg += g * 0.6;
+                cb += g * 0.3;
+            }
+            if m == FLAME {
+                let f = 0.85 + 0.25 * flick;
+                cr = f;
+                cg = 0.72 * f;
+                cb = 0.38 * f;
+            }
+
+            cr = self.tone[((cr * 256.0) as usize).min(1024)];
+            cg = self.tone[((cg * 256.0) as usize).min(1024)];
+            cb = self.tone[((cb * 256.0) as usize).min(1024)];
+            let peak = cr.max(cg).max(cb).max(1e-4);
+            let level = clamp01(fl + (1.0 - fl) * fast_pow110(peak) * 1.02) * fade;
+            write_halftone_cell_peak(cells, k, cr, cg, cb, peak, level, self.dith[k], &self.lut);
+        }
+
         for p in &self.petals {
-            let xx = (p.x + p.vx * t + p.sw * (t * p.sf + p.ph).sin()).rem_euclid(240.0) - 20.0;
-            let yy = (p.y + p.vy * t + 0.6 * (t * p.sf * 1.7 + p.ph).sin()).rem_euclid(120.0) - 10.0;
+            let xx = (p.x + p.vx * t + p.sw * fast_sin(t * p.sf + p.ph)).rem_euclid(240.0) - 20.0;
+            let yy = (p.y + p.vy * t + 0.6 * fast_sin(t * p.sf * 1.7 + p.ph)).rem_euclid(120.0) - 10.0;
             let x = (xx * SCALE).round() as i32;
             let r = (yy * SCALE).round() as i32;
             if x < 0 || x >= W as i32 || r < 0 || r >= H as i32 {
                 continue;
             }
-            let k = (r as usize) * W + (x as usize);
-            let face = (0.55 + 0.45 * (t * p.tum + p.ph).sin().abs()) * if self.mat[k] == POND || self.mat[k] == BANK { 0.6 } else { 1.0 };
-            let lg = self.glow[k] * flick * 1.6;
-            self.pr[k] = 1.0 * face + lg * 0.6;
-            self.pg[k] = 0.76 * face + lg * 0.35;
-            self.pb[k] = 0.84 * face + lg * 0.1;
-            self.pmask[k] = 1;
-        }
-
-        for r in 0..H {
-            let y = (r as f32 + 0.5) * INV_S;
-            for x in 0..W {
-                let k = r * W + x;
-                let xc = (x as f32 + 0.5) * INV_S;
-                let m = self.mat[k];
-                let mut fl = self.floor_a[k];
-                let mut fade = 1.0f32;
-                let (mut cr, mut cg, mut cb) = if m == POND {
-                    let depth = (y - SHORE) / (100.0 - SHORE);
-                    let wob = (y * 1.7 - t * 2.0 + (xc * 0.13 + t * 0.6).sin() * 1.4).sin() * (0.05 + 0.8 * depth);
-                    let sx = ((xc + wob) * SCALE - 0.5).round().clamp(0.0, (W - 1) as f32) as usize;
-                    let w = noise_p(xc * 0.14 + t * 0.2, y * 1.1 - t * 0.8, 0);
-                    let sr_idx = ((SHORE - (y - SHORE) * 1.35 + (w - 0.5) * 3.0 * depth) * SCALE - 0.5)
-                        .round()
-                        .clamp(0.0, (SHORE_R - 1) as f32) as usize;
-                    let j = sr_idx * W + sx;
-                    let lit = mix(0.95, 0.6, smooth(SHORE + 1.0, SHORE + 6.0, y)) * (0.8 + 0.4 * w);
-                    let mut r0 = self.rr[j] * lit * 0.9;
-                    let mut g0 = self.rg[j] * lit * 0.92;
-                    let mut b0 = self.rb[j] * lit + 0.03;
-                    let glint = smooth(0.74, 0.95, w) * 0.06;
-                    r0 += glint;
-                    g0 += glint * 0.8;
-                    b0 += glint;
-                    let sl = (-(xc - LX - 9.0 - (y - SHORE) * 0.25).abs() / (3.5 + depth * 3.0)).exp()
-                        * smooth(0.45, 0.8, w)
-                        * flick;
-                    r0 += sl;
-                    g0 += sl * 0.62;
-                    b0 += sl * 0.25;
-                    fade = smooth(102.0, 91.0, y);
-                    (r0, g0, b0)
-                } else {
-                    let mut r0 = self.r_base[k];
-                    let mut g0 = self.g_base[k];
-                    let mut b0 = self.b_base[k];
-                    if m == SKY && r >= C0_R && r < C1_R {
-                        let sx = x as f32 + cdrift;
-                        let ix = sx.floor() as usize;
-                        let fx = sx - ix as f32;
-                        let i0 = (r - C0_R) * CW + (ix % CW);
-                        let i1 = (r - C0_R) * CW + ((ix + 1) % CW);
-                        let c = self.ccov[i0] + (self.ccov[i1] - self.ccov[i0]) * fx;
-                        if c > 0.01 {
-                            let l = self.clit[i0] + (self.clit[i1] - self.clit[i0]) * fx;
-                            let sun = l * (0.45 + 0.55 * smooth(C0, C1, y)) * (0.6 + 0.4 * (-(xc - 80.0).abs() / 90.0).exp());
-                            let a = c * 0.85;
-                            r0 = mix(r0, mix(0.2, 1.0, sun), a);
-                            g0 = mix(g0, mix(0.12, 0.58, sun), a);
-                            b0 = mix(b0, mix(0.27, 0.5, sun), a);
-                        }
-                    }
-                    (r0, g0, b0)
-                };
-
-                let wm = self.warmth[k];
-                if wm > 0.0 {
-                    let g = self.glow[k] * flick * wm;
-                    cr += g;
-                    cg += g * 0.58;
-                    cb += g * 0.22;
-                } else if m == SKY || m == POND {
-                    let g = self.glow[k] * flick * 0.6;
-                    cr += g;
-                    cg += g * 0.6;
-                    cb += g * 0.3;
-                }
-                if m == FLAME {
-                    let f = 0.85 + 0.25 * flick;
-                    cr = f;
-                    cg = 0.72 * f;
-                    cb = 0.38 * f;
-                }
-                if self.pmask[k] != 0 && m != FLAME {
-                    cr = self.pr[k];
-                    cg = self.pg[k];
-                    cb = self.pb[k];
-                    fl = 0.3;
-                }
-
-                cr = self.tone[((cr * 256.0) as usize).min(1024)];
-                cg = self.tone[((cg * 256.0) as usize).min(1024)];
-                cb = self.tone[((cb * 256.0) as usize).min(1024)];
-                let peak = cr.max(cg).max(cb).max(1e-4);
-                let level = clamp01(fl + (1.0 - fl) * peak.powf(1.1) * 1.02) * fade;
-                write_halftone_cell(cells, k, r, x, cr, cg, cb, level, self.dith[k], &self.lut, &PALETTE);
+            let ru = r as usize;
+            let xu = x as usize;
+            let k = ru * W + xu;
+            let m = self.mat[k];
+            if m == FLAME {
+                continue;
             }
+            let face = (0.55 + 0.45 * fast_sin(t * p.tum + p.ph).abs()) * if m == POND || m == BANK { 0.6 } else { 1.0 };
+            let lg = self.glow[k] * flick * 1.6;
+            let cr = self.tone[(((1.0 * face + lg * 0.6) * 256.0) as usize).min(1024)];
+            let cg = self.tone[(((0.76 * face + lg * 0.35) * 256.0) as usize).min(1024)];
+            let cb = self.tone[(((0.84 * face + lg * 0.1) * 256.0) as usize).min(1024)];
+            let fade = if m == POND { smooth(102.0, 91.0, (ru as f32 + 0.5) * INV_S) } else { 1.0 };
+            let peak = cr.max(cg).max(cb).max(1e-4);
+            let level = clamp01(0.3 + 0.7 * fast_pow110(peak) * 1.02) * fade;
+            write_halftone_cell_peak(cells, k, cr, cg, cb, peak, level, self.dith[k], &self.lut);
         }
 
         let moon_col = PALETTE[self.lut.nearest(1.0, 0.96, 0.86) as usize];

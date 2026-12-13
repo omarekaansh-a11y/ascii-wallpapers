@@ -1,6 +1,6 @@
 use crate::common::{
-    clamp01, fbm_p, hash, mix, noise_p, smooth, write_halftone_cell, PaletteLut, BAYER, H, INV_S,
-    N, SCALE, W,
+    clamp01, fast_exp, fast_pow115, fast_sin, fast_cos, fbm_p, hash, mix, noise, smooth,
+    write_halftone_cell_peak, PaletteLut, BAYER, H, INV_S, N, SCALE, W,
 };
 
 const WATER: f32 = 62.0;
@@ -40,10 +40,12 @@ pub struct JalMahal {
     solid: Vec<u8>,
     mist: Vec<f32>,
     band: [f32; H],
+    sky_cells: Vec<u8>,
     birds: Vec<Bird>,
     fr: Vec<f32>,
     fg: Vec<f32>,
     fb: Vec<f32>,
+    dirty_sky: Vec<usize>,
 }
 
 #[inline(always)]
@@ -360,6 +362,26 @@ impl JalMahal {
             });
         }
 
+        let mut sky_cells = vec![0u8; WATER_R * W * 4];
+        let mut fr = vec![0.0f32; N];
+        let mut fg = vec![0.0f32; N];
+        let mut fb = vec![0.0f32; N];
+        for r in 0..WATER_R {
+            for x in 0..W {
+                let k = r * W + x;
+                let cr = sr[k];
+                let cg = sg[k];
+                let cb = sb[k];
+                fr[k] = cr;
+                fg[k] = cg;
+                fb[k] = cb;
+                let peak = cr.max(cg).max(cb).max(1e-4);
+                let level = clamp01(fast_pow115(clamp01((peak - 0.18) / 0.78)));
+                let dither = BAYER[(r & 3) * 4 + (x & 3)];
+                write_halftone_cell_peak(&mut sky_cells, k, cr, cg, cb, peak, level, dither, &lut);
+            }
+        }
+
         Self {
             lut,
             sr,
@@ -368,72 +390,133 @@ impl JalMahal {
             solid,
             mist,
             band,
+            sky_cells,
             birds,
-            fr: vec![0.0; N],
-            fg: vec![0.0; N],
-            fb: vec![0.0; N],
+            fr,
+            fg,
+            fb,
+            dirty_sky: Vec::with_capacity(256),
         }
     }
 
     #[inline(always)]
-    fn set_px(&mut self, x: f32, r: f32, c: [f32; 3], a: f32) {
+    fn set_px(&mut self, cells: &mut [u8], x: f32, r: f32, c: [f32; 3], a: f32) {
         let xi = (x * SCALE).round() as i32;
         let ri = (r * SCALE).round() as i32;
         if xi < 0 || xi >= W as i32 || ri < 0 || ri >= H as i32 {
             return;
         }
-        let k = (ri as usize) * W + (xi as usize);
-        self.fr[k] = mix(self.fr[k], c[0], a);
-        self.fg[k] = mix(self.fg[k], c[1], a);
-        self.fb[k] = mix(self.fb[k], c[2], a);
+        let ru = ri as usize;
+        let xu = xi as usize;
+        let k = ru * W + xu;
+        if ru < WATER_R {
+            self.dirty_sky.push(k);
+        }
+        let cr = mix(self.fr[k], c[0], a);
+        let cg = mix(self.fg[k], c[1], a);
+        let cb = mix(self.fb[k], c[2], a);
+        self.fr[k] = cr;
+        self.fg[k] = cg;
+        self.fb[k] = cb;
+        let fade = if ru <= 117 { 1.0 } else { smooth(100.0, 78.0, (ru as f32 + 0.5) * INV_S) };
+        let peak = cr.max(cg).max(cb).max(1e-4);
+        let level = fast_pow115(clamp01((peak - 0.18) / 0.78)) * fade;
+        let dither = BAYER[(ru & 3) * 4 + (xu & 3)];
+        write_halftone_cell_peak(cells, k, cr, cg, cb, peak, level, dither, &self.lut);
     }
 
     pub fn render(&mut self, t: f32, cells: &mut [u8]) {
         let drift = t * 1.6 * SCALE;
-        for r in 0..H {
-            let y = (r as f32 + 0.5) * INV_S;
-            let mo = (drift * (0.6 + 0.4 * self.band[r])).floor() as i32;
+        cells[..WATER_R * W * 4].copy_from_slice(&self.sky_cells);
+
+        for r in 0..WATER_R {
+            let b = self.band[r];
+            if b <= 0.01 {
+                continue;
+            }
+            let mo = (drift * (0.6 + 0.4 * b)).floor() as i32;
+            let row_off = r * W;
+            let mist_off = r * MW;
+            let bayer_row = (r & 3) * 4;
             for x in 0..W {
-                let k = r * W + x;
+                let mx = (x as i32 - mo).rem_euclid(MW as i32) as usize;
+                let mv = self.mist[mist_off + mx] * b;
+                if mv > 0.01 {
+                    let k = row_off + x;
+                    let a = mv * if self.solid[k] != 0 { 0.4 } else { 0.75 };
+                    let cr = mix(self.sr[k], 0.98, a);
+                    let cg = mix(self.sg[k], 0.86, a);
+                    let cb = mix(self.sb[k], 0.86, a);
+                    let peak = cr.max(cg).max(cb).max(1e-4);
+                    let level = fast_pow115(clamp01((peak - 0.18) / 0.78));
+                    let dither = BAYER[bayer_row + (x & 3)];
+                    write_halftone_cell_peak(cells, k, cr, cg, cb, peak, level, dither, &self.lut);
+                }
+            }
+        }
+
+        let t015 = t * 0.15;
+        let t09 = t * 0.9;
+        let t03 = t * 0.3;
+        let t16 = t * 1.6;
+        let t005 = t * 0.05;
+        let t06 = t * 0.6;
+        let t04 = t * 0.4;
+        let t12 = t * 1.2;
+
+        for r in WATER_R..H {
+            let y = (r as f32 + 0.5) * INV_S;
+            let d = y - WATER;
+            let b = self.band[r];
+            let mo = (drift * (0.6 + 0.4 * b)).floor() as i32;
+            let amp = 0.15 + d * 0.07;
+            let amp3 = amp * 3.0;
+            let w_y = 0.3 + d * 0.05;
+            let dim_base = 0.86 - 0.12 * smooth(0.0, 38.0, d);
+            let edge = if d < 1.0 { 0.14 } else { 0.0 };
+            let ln_amp = 0.04 + 0.08 * smooth(0.0, 30.0, d);
+            let inv_path_w = 1.0 / (4.0 + d * 0.45);
+            let fade = smooth(100.0, 78.0, y);
+            let row_off = r * W;
+            let mist_off = r * MW;
+            let bayer_row = (r & 3) * 4;
+            let d07 = d * 0.7 - t09;
+            let d16 = d * 1.6 - t16;
+            let d24 = d * 2.4 - t06;
+            let d14 = d * 1.4 - t12;
+
+            for x in 0..W {
+                let k = row_off + x;
                 let xf = (x as f32 + 0.5) * INV_S;
-                let (mut cr, mut cg, mut cb) = if r < WATER_R {
-                    (self.sr[k], self.sg[k], self.sb[k])
-                } else {
-                    let d = y - WATER;
-                    let w = noise_p(xf * 0.05 + t * 0.15, d * 0.7 - t * 0.9, 0) - 0.5
-                        + 0.5 * (noise_p(xf * 0.16 - t * 0.3, d * 1.6 - t * 1.6, 0) - 0.5);
-                    let amp = 0.15 + d * 0.07;
-                    let sx = ((xf + w * amp * 3.0) * SCALE - 0.5).round().clamp(0.0, (W - 1) as f32) as usize;
-                    let sr_idx = ((WATER - d + w * (0.3 + d * 0.05)) * SCALE - 0.5)
-                        .round()
-                        .clamp(0.0, (WATER_R - 1) as f32) as usize;
-                    let j = sr_idx * W + sx;
-                    let dim = (0.86 - 0.12 * smooth(0.0, 38.0, d)) * if self.solid[j] != 0 { 0.8 } else { 1.0 };
-                    let edge = if d < 1.0 { 0.14 } else { 0.0 };
-                    let mut r0 = self.sr[j] * dim + 0.07 + edge;
-                    let mut g0 = self.sg[j] * dim + 0.02 + edge;
-                    let mut b0 = self.sb[j] * dim + 0.02 + edge * 1.1;
+                let w = noise(xf * 0.05 + t015, d07) - 0.5
+                    + 0.5 * (noise(xf * 0.16 - t03, d16) - 0.5);
+                let sx = ((xf + w * amp3) * SCALE - 0.5).round().clamp(0.0, (W - 1) as f32) as usize;
+                let sr_idx = ((WATER - d + w * w_y) * SCALE - 0.5)
+                    .round()
+                    .clamp(0.0, (WATER_R - 1) as f32) as usize;
+                let j = sr_idx * W + sx;
+                let dim = dim_base * if self.solid[j] != 0 { 0.8 } else { 1.0 };
+                let mut cr = self.sr[j] * dim + 0.07 + edge;
+                let mut cg = self.sg[j] * dim + 0.02 + edge;
+                let mut cb = self.sb[j] * dim + 0.02 + edge * 1.1;
 
-                    let line = noise_p(xf * 0.03 - t * 0.05, d * 2.4 - t * 0.6, 0);
-                    let ln = (smooth(0.6, 0.85, line) - smooth(0.4, 0.15, line) * 0.7) * (0.04 + 0.08 * smooth(0.0, 30.0, d));
-                    r0 += ln;
-                    g0 += ln;
-                    b0 += ln * 1.1;
+                let line = noise(xf * 0.03 - t005, d24);
+                let ln = (smooth(0.6, 0.85, line) - smooth(0.4, 0.15, line) * 0.7) * ln_amp;
+                cr += ln;
+                cg += ln;
+                cb += ln * 1.1;
 
-                    let path_w = 4.0 + d * 0.45;
-                    let pd = (xf - SUN_X - w * 2.0) / path_w;
-                    let path = (-pd * pd).exp();
-                    let glint = smooth(0.55, 0.82, noise_p(xf * 0.3 + t * 0.4, d * 1.4 - t * 1.2, 0)) * path;
-                    r0 += 0.55 * glint + 0.2 * path;
-                    g0 += 0.45 * glint + 0.15 * path;
-                    b0 += 0.22 * glint + 0.04 * path;
-                    (r0, g0, b0)
-                };
+                let pd = (xf - SUN_X - w * 2.0) * inv_path_w;
+                let path = fast_exp(-pd * pd);
+                let glint = smooth(0.55, 0.82, noise(xf * 0.3 + t04, d14)) * path;
+                cr += 0.55 * glint + 0.2 * path;
+                cg += 0.45 * glint + 0.15 * path;
+                cb += 0.22 * glint + 0.04 * path;
 
                 let mx = (x as i32 - mo).rem_euclid(MW as i32) as usize;
-                let mv = self.mist[r * MW + mx] * self.band[r];
+                let mv = self.mist[mist_off + mx] * b;
                 if mv > 0.01 {
-                    let a = mv * if r < WATER_R && self.solid[k] != 0 { 0.4 } else { 0.75 };
+                    let a = mv * 0.75;
                     cr = mix(cr, 0.98, a);
                     cg = mix(cg, 0.86, a);
                     cb = mix(cb, 0.86, a);
@@ -441,11 +524,15 @@ impl JalMahal {
                 self.fr[k] = cr;
                 self.fg[k] = cg;
                 self.fb[k] = cb;
+                let peak = cr.max(cg).max(cb).max(1e-4);
+                let level = fast_pow115(clamp01((peak - 0.18) / 0.78)) * fade;
+                let dither = BAYER[bayer_row + (x & 3)];
+                write_halftone_cell_peak(cells, k, cr, cg, cb, peak, level, dither, &self.lut);
             }
         }
 
-        let bx = 158.0 + 4.0 * (t * 0.08).sin();
-        let by = 79.0 + 0.4 * (t * 1.3).sin();
+        let bx = 158.0 + 4.0 * fast_sin(t * 0.08);
+        let by = 79.0 + 0.4 * fast_sin(t * 1.3);
         const WOOD: [f32; 3] = [0.24, 0.15, 0.12];
         const WOOD2: [f32; 3] = [0.4, 0.26, 0.18];
         const MAN: [f32; 3] = [0.2, 0.15, 0.19];
@@ -455,8 +542,9 @@ impl JalMahal {
             for a in 0..90 {
                 let ang = (a as f32 / 90.0) * std::f32::consts::TAU;
                 self.set_px(
-                    bx - 9.0 + ang.cos() * rad * 2.0,
-                    by + 5.0 + ang.sin() * rad * 0.4,
+                    cells,
+                    bx - 9.0 + fast_cos(ang) * rad * 2.0,
+                    by + 5.0 + fast_sin(ang) * rad * 0.4,
                     [0.98, 0.9, 0.86],
                     0.6 * (1.0 - rad / 10.0),
                 );
@@ -465,33 +553,33 @@ impl JalMahal {
         for i in -18..=18 {
             let fi = i as f32 * INV_S;
             let rise = (fi.abs() / 12.0).powi(3) * 3.2;
-            self.set_px(bx + fi, by - rise, WOOD2, 1.0);
+            self.set_px(cells, bx + fi, by - rise, WOOD2, 1.0);
             if fi.abs() < 11.5 {
-                self.set_px(bx + fi, by + 1.0 - rise * 0.3, WOOD, 1.0);
+                self.set_px(cells, bx + fi, by + 1.0 - rise * 0.3, WOOD, 1.0);
             }
             if fi.abs() < 9.5 {
-                self.set_px(bx + fi, by + 2.0, WOOD, 1.0);
+                self.set_px(cells, bx + fi, by + 2.0, WOOD, 1.0);
             }
             if fi.abs() < 10.0 && hash(i + (t * 4.0).floor() as i32, 9) > 0.3 {
-                self.set_px(bx + fi + (t * 2.0 + fi).sin() * 0.6, by + 4.0, [0.32, 0.26, 0.32], 0.7);
+                self.set_px(cells, bx + fi + fast_sin(t * 2.0 + fi) * 0.6, by + 4.0, [0.32, 0.26, 0.32], 0.7);
             }
         }
         for j in 0..14 {
             let fj = j as f32 * INV_S;
-            self.set_px(bx + 3.0, by - 1.0 - fj, MAN, 1.0);
+            self.set_px(cells, bx + 3.0, by - 1.0 - fj, MAN, 1.0);
             if fj > 1.0 && fj < 7.0 {
-                self.set_px(bx + 4.0, by - 1.0 - fj, MAN, 1.0);
+                self.set_px(cells, bx + 4.0, by - 1.0 - fj, MAN, 1.0);
             }
         }
-        self.set_px(bx + 5.0, by - 6.0, MAN, 1.0);
-        self.set_px(bx + 6.0, by - 7.0, MAN, 1.0);
-        self.set_px(bx + 3.0, by - 11.0, MAN, 1.0);
-        self.set_px(bx + 4.0, by - 11.0, MAN, 1.0);
-        self.set_px(bx + 3.0, by - 12.0, [0.9, 0.3, 0.28], 1.0);
-        self.set_px(bx + 4.0, by - 12.0, [0.9, 0.3, 0.28], 1.0);
+        self.set_px(cells, bx + 5.0, by - 6.0, MAN, 1.0);
+        self.set_px(cells, bx + 6.0, by - 7.0, MAN, 1.0);
+        self.set_px(cells, bx + 3.0, by - 11.0, MAN, 1.0);
+        self.set_px(cells, bx + 4.0, by - 11.0, MAN, 1.0);
+        self.set_px(cells, bx + 3.0, by - 12.0, [0.9, 0.3, 0.28], 1.0);
+        self.set_px(cells, bx + 4.0, by - 12.0, [0.9, 0.3, 0.28], 1.0);
         for j in 0..36 {
             let fj = j as f32 * INV_S;
-            self.set_px(bx + 8.0 - fj * 0.7, by - 13.0 + fj * 0.85, [0.3, 0.22, 0.18], 1.0);
+            self.set_px(cells, bx + 8.0 - fj * 0.7, by - 13.0 + fj * 0.85, [0.3, 0.22, 0.18], 1.0);
         }
 
         for bi in 0..self.birds.len() {
@@ -503,38 +591,31 @@ impl JalMahal {
             let b_low = self.birds[bi].low;
 
             let x = (b_x0 + b_v * t).rem_euclid(260.0) - 30.0;
-            let f = (t * if b_low { 7.0 } else { 5.0 } + b_ph).sin();
-            let y = b_y0 + 0.8 * (t * 0.7 + b_ph).sin();
+            let f = fast_sin(t * if b_low { 7.0 } else { 5.0 } + b_ph);
+            let y = b_y0 + 0.8 * fast_sin(t * 0.7 + b_ph);
             let ink = if b_low { [1.0, 0.99, 0.96] } else { [0.3, 0.27, 0.36] };
-            self.set_px(x, y, ink, 1.0);
+            self.set_px(cells, x, y, ink, 1.0);
             let steps = (b_span as f32 * SCALE).round() as i32;
             for i in 1..=steps {
                 let fi = i as f32 * INV_S;
                 let lift = -f * fi * 0.7 + if i == steps { 0.3 } else { 0.0 };
-                self.set_px(x - fi, y + lift, ink, 1.0);
-                self.set_px(x + fi, y + lift, ink, 1.0);
+                self.set_px(cells, x - fi, y + lift, ink, 1.0);
+                self.set_px(cells, x + fi, y + lift, ink, 1.0);
             }
             if b_low {
-                self.set_px(x + 1.0, y + 0.6, ink, 1.0);
-                self.set_px(x + 2.0, y + 0.4, [0.95, 0.75, 0.3], 1.0);
+                self.set_px(cells, x + 1.0, y + 0.6, ink, 1.0);
+                self.set_px(cells, x + 2.0, y + 0.4, [0.95, 0.75, 0.3], 1.0);
                 if y + 6.0 < 100.0 {
-                    self.set_px(x, y + 5.0, [0.9, 0.88, 0.88], 0.45);
+                    self.set_px(cells, x, y + 5.0, [0.9, 0.88, 0.88], 0.45);
                 }
             }
         }
 
-        for r in 0..H {
-            let fade = smooth(100.0, 78.0, (r as f32 + 0.5) * INV_S);
-            for x in 0..W {
-                let k = r * W + x;
-                let cr = self.fr[k];
-                let cg = self.fg[k];
-                let cb = self.fb[k];
-                let peak = cr.max(cg).max(cb).max(1e-4);
-                let level = clamp01((peak - 0.18) / 0.78).powf(1.15) * fade;
-                let dither = BAYER[(r & 3) * 4 + (x & 3)];
-                write_halftone_cell(cells, k, r, x, cr, cg, cb, level, dither, &self.lut, &PALETTE);
-            }
+        for &k in &self.dirty_sky {
+            self.fr[k] = self.sr[k];
+            self.fg[k] = self.sg[k];
+            self.fb[k] = self.sb[k];
         }
+        self.dirty_sky.clear();
     }
 }

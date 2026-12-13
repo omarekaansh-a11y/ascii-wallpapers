@@ -1,6 +1,6 @@
 use crate::common::{
-    clamp01, fbm, fbm_wrap, hash, mix, noise, smooth, PaletteLut, BAYER, COVER, H, INV_S, N,
-    SCALE, W,
+    clamp01, fast_cos, fast_exp, fast_sin, fbm, fbm_wrap, hash, mix, noise, smooth, PaletteLut,
+    BAYER, H, INV_COVER, INV_S, N, SCALE, W,
 };
 
 const LOG_W: f32 = 200.0;
@@ -154,6 +154,12 @@ pub struct StormPlains {
     bolts: Vec<Bolt>,
     hb: f32,
     pump_y: f32,
+    static_cells: Vec<u8>,
+    is_static_mat: Vec<u8>,
+    sky_sun: Vec<f32>,
+    ear_sun_w: Vec<f32>,
+    row_fade: Vec<f32>,
+    lamp_glow: Vec<f32>,
 }
 
 impl StormPlains {
@@ -593,8 +599,107 @@ impl StormPlains {
             bolts.push(Bolt { x: segs[0].0, field });
         }
 
+        let lut = PaletteLut::new(&PALETTE);
+        let hw0 = 58.0f32;
+        let mut sky_sun = vec![0.0f32; W];
+        let mut ear_sun_w = vec![0.0f32; W];
+        for x in 0..W {
+            let px = (x as f32 + 0.5) * INV_S;
+            let sd1 = (px - SUN_X) / 80.0;
+            sky_sun[x] = (-sd1 * sd1).exp();
+            let sd2 = (px - SUN_X) / 120.0;
+            ear_sun_w[x] = 0.5 + 0.5 * (-sd2 * sd2).exp();
+        }
+        let mut row_fade = vec![1.0f32; H];
+        for r in 0..H {
+            let y = (r as f32 + 0.5) * INV_S;
+            row_fade[r] = smooth(LOG_H + 10.0, LOG_H - 8.0, y);
+        }
+        let mut static_cells = vec![0u8; N * 4];
+        let mut is_static_mat = vec![0u8; N];
+        let mut lamp_glow = vec![0.0f32; N];
+        for r in 0..H {
+            let y = (r as f32 + 0.5) * INV_S;
+            let p = (y - HZ_F) / (LOG_H - HZ_F);
+            for x in 0..W {
+                let px = (x as f32 + 0.5) * INV_S;
+                let k = r * W + x;
+                let m = mat[k];
+                let lx = px - 50.5;
+                let ly = y - (hw0 + 3.5);
+                if m != PANE && lx * lx + ly * ly < 200.0 {
+                    lamp_glow[k] = (-(lx * lx + ly * ly * 2.0).sqrt() / 3.0).exp() * 0.5;
+                }
+                if m == ROAD {
+                    let sd = (px - SUN_X) / 110.0;
+                    let sun = 0.5 + 0.5 * (-sd * sd).exp();
+                    let rut = if ((px - road_c(p)).abs() - road_w(p) * 0.45).abs() < 0.4 + p * 0.8 {
+                        0.6
+                    } else {
+                        1.0
+                    };
+                    let l_val = (0.6 + 0.3 * noise(px * 0.5, y * 0.5)) * sun * rut * (1.0 - 0.65 * p);
+                    sr[k] = 0.08 + 0.42 * l_val;
+                    sg[k] = 0.06 + 0.3 * l_val;
+                    sb[k] = 0.07 + 0.26 * l_val;
+                    floor_of[k] = 0.05;
+                    is_static_mat[k] = 1;
+                } else if m == BELT {
+                    let h = smooth(130.0, 190.0, px);
+                    sr[k] = mix(0.07, 0.1, h);
+                    sg[k] = mix(0.05, 0.1, h);
+                    sb[k] = mix(0.1, 0.17, h);
+                    floor_of[k] = 0.06;
+                    is_static_mat[k] = 1;
+                } else if m == TREE {
+                    let rim = noise(px * 0.6, y * 0.6);
+                    sr[k] = 0.06 + 0.06 * rim;
+                    sg[k] = 0.04 + 0.03 * rim;
+                    sb[k] = 0.07 + 0.04 * rim;
+                    floor_of[k] = 0.03;
+                    is_static_mat[k] = 1;
+                } else if m == HOUSE || m == PUMP {
+                    let rim = if m == HOUSE && px < 40.8 { 0.18 } else { 0.0 };
+                    sr[k] = 0.07 + rim;
+                    sg[k] = 0.05 + rim * 0.55;
+                    sb[k] = 0.09 + rim * 0.3;
+                    floor_of[k] = 0.03;
+                    is_static_mat[k] = 1;
+                } else if m == ROOF {
+                    sr[k] = 0.1;
+                    sg[k] = 0.06;
+                    sb[k] = 0.1;
+                    floor_of[k] = 0.03;
+                    is_static_mat[k] = 1;
+                }
+                if is_static_mat[k] != 0 {
+                    let lg = lamp_glow[k];
+                    let cr = sr[k] + lg;
+                    let cg = sg[k] + lg * 0.66;
+                    let cb = sb[k] + lg * 0.25;
+                    let fade = if m == ROAD { row_fade[r] } else { 1.0 };
+                    let fl = floor_of[k];
+                    let peak = cr.max(cg).max(cb).max(1e-4);
+                    let level = clamp01(fl + (1.0 - fl) * peak * 0.97 + jit[k]) * fade;
+                    let step = (level * 3.0 + BAYER[(r & 3) * 4 + (x & 3)]).round().clamp(0.0, 3.0) as usize;
+                    let off = k * 4;
+                    if step == 0 {
+                        static_cells[off] = 255;
+                    } else {
+                        let want = ((level + 0.04) * INV_COVER[step]).min(1.0);
+                        let s = (0.14 + 0.86 * want).min(0.45 + 0.8 * level) / peak;
+                        let rgb = lut.nearest_rgb(cr * s, cg * s, cb * s);
+                        static_cells[off] = (step - 1) as u8;
+                        static_cells[off + 1] = rgb[0];
+                        static_cells[off + 2] = rgb[1];
+                        static_cells[off + 3] = rgb[2];
+                    }
+                }
+            }
+        }
+
         Self {
-            lut: PaletteLut::new(&PALETTE),
+            lut,
             sr,
             sg,
             sb,
@@ -621,6 +726,12 @@ impl StormPlains {
             bolts,
             hb,
             pump_y,
+            static_cells,
+            is_static_mat,
+            sky_sun,
+            ear_sun_w,
+            row_fade,
+            lamp_glow,
         }
     }
 
@@ -718,7 +829,7 @@ impl StormPlains {
         let g_off = t * 9.0;
 
         for &(k, ph, sp, a) in &self.stars {
-            self.star_buf[k] = a * (0.55 + 0.45 * (t * sp + ph).sin());
+            self.star_buf[k] = a * (0.55 + 0.45 * fast_sin(t * sp + ph));
         }
 
         for &k in &self.touched {
@@ -728,7 +839,7 @@ impl StormPlains {
         for &(ex, eh, ph, foot, hl) in &self.ears {
             let gu_idx = (H - 1 - HZ) * GW + ((ex as i32 - (g_off * 1.5).floor() as i32).rem_euclid(GW as i32)) as usize;
             let gu = self.gust[gu_idx];
-            let lean = 0.7 + 0.7 * (t * 1.7 + ph).sin() + 1.8 * gu;
+            let lean = 0.7 + 0.7 * fast_sin(t * 1.7 + ph) + 1.8 * gu;
             let eh_p = (eh as f32 * SCALE).round() as i32;
             let hl_p = (hl as f32 * SCALE).round() as i32;
             let tall = eh_p + hl_p;
@@ -778,16 +889,34 @@ impl StormPlains {
             }
         }
 
-        let hw0 = 58.0f32;
         let pump_x = 66.0f32;
         let pump_y = self.pump_y;
+        let has_flash = intensity > 0.01;
+        let t_pane = fast_sin(t * 3.7);
 
         for r in 0..H {
             let y = (r as f32 + 0.5) * INV_S;
             let p = (y - HZ_F) / (LOG_H - HZ_F);
+            let fade_row = self.row_fade[r];
+            let in_pump_y = y - pump_y > -4.0 && y - pump_y < 4.0;
+            let g_off_p = (g_off * (0.5 + p)).floor() as i32;
+            let field_amp = 0.9 + 1.4 * p;
+            let sway_y = t * 2.1 + y * 0.17;
+            let r_lt_hz = r < HZ;
+            let row_cw = r * CW;
+            let row_tw = r * TW;
+            let row_gw = if r >= HZ { (r - HZ) * GW } else { 0 };
+
             for x in 0..W {
-                let px = (x as f32 + 0.5) * INV_S;
                 let k = r * W + x;
+                let e = self.ear[k];
+                if !has_flash && e == 0.0 && !in_pump_y && self.is_static_mat[k] != 0 {
+                    let off = k * 4;
+                    cells[off..off + 4].copy_from_slice(&self.static_cells[off..off + 4]);
+                    continue;
+                }
+
+                let px = (x as f32 + 0.5) * INV_S;
                 let m = self.mat[k];
                 let mut cr = self.sr[k];
                 let mut cg = self.sg[k];
@@ -798,17 +927,16 @@ impl StormPlains {
 
                 if m == SKY {
                     let c = self.cloud[k];
-                    if c < 0.98 && r < HZ {
+                    if c < 0.98 && r_lt_hz {
                         let sx = px + drift;
                         let ix_f = sx.floor();
                         let fx = sx - ix_f;
                         let ix = (ix_f as i32).rem_euclid(CW as i32) as usize;
-                        let s0 = self.streak[r * CW + ix];
-                        let s1 = self.streak[r * CW + ((ix + 1) % CW)];
+                        let s0 = self.streak[row_cw + ix];
+                        let s1 = self.streak[row_cw + if ix + 1 < CW { ix + 1 } else { 0 }];
                         let s = (s0 + (s1 - s0) * fx) * (1.0 - c) * smooth(105.0, 55.0, px) * 0.75;
                         if s > 0.005 {
-                            let sd = (px - SUN_X) / 80.0;
-                            let sun = (-sd * sd).exp();
+                            let sun = self.sky_sun[x];
                             cr = mix(cr, 0.5 + 0.5 * sun, s);
                             cg = mix(cg, 0.24 + 0.36 * sun, s);
                             cb = mix(cb, 0.34 + 0.06 * sun, s);
@@ -836,23 +964,23 @@ impl StormPlains {
                         }
                     }
                 } else if m == FIELD || m == PLAIN {
-                    let gi = (r - HZ) * GW + ((px.floor() as i32 - (g_off * (0.5 + p)).floor() as i32).rem_euclid(GW as i32)) as usize;
+                    let gi = row_gw + ((px.floor() as i32 - g_off_p).rem_euclid(GW as i32)) as usize;
                     let gu = self.gust[gi];
-                    let g = self.sr[k] - 0.06;
                     if m == FIELD {
-                        let sway = 0.5 * (t * 2.1 + px * 0.05 + y * 0.17).sin() + 2.2 * gu;
+                        let g = self.sr[k] - 0.06;
+                        let sway = 0.5 * fast_sin(sway_y + px * 0.05) + 2.2 * gu;
                         let u = self.persp[k] + sway;
                         let ui = u.floor() as i32;
                         let uf = u - ui as f32;
-                        let a0 = self.wheat[r * TW + (ui & 511) as usize];
-                        let a1 = self.wheat[r * TW + ((ui + 1) & 511) as usize];
+                        let a0 = self.wheat[row_tw + (ui & 511) as usize];
+                        let a1 = self.wheat[row_tw + ((ui + 1) & 511) as usize];
                         let tex = a0 + (a1 - a0) * uf;
-                        let v = clamp01(0.55 + (tex - 0.5) * (0.9 + 1.4 * p));
+                        let v = clamp01(0.55 + (tex - 0.5) * field_amp);
                         let l_val = (v * 0.7 + 0.4 * gu) * self.field_light[k];
                         cr = 0.04 + 0.7 * l_val + 0.9 * g;
                         cg = 0.03 + 0.48 * l_val + 0.48 * g;
                         cb = 0.035 + 0.18 * l_val + 0.12 * g;
-                        fade = smooth(LOG_H + 10.0, LOG_H - 8.0, y);
+                        fade = fade_row;
                     } else {
                         let v = 0.75 + 0.45 * gu;
                         cr *= v;
@@ -861,44 +989,9 @@ impl StormPlains {
                     }
                     floor = 0.05;
                 } else if m == ROAD {
-                    let sd = (px - SUN_X) / 110.0;
-                    let sun = 0.5 + 0.5 * (-sd * sd).exp();
-                    let rut = if ((px - road_c(p)).abs() - road_w(p) * 0.45).abs() < 0.4 + p * 0.8 {
-                        0.6
-                    } else {
-                        1.0
-                    };
-                    let l_val = (0.6 + 0.3 * noise(px * 0.5, y * 0.5)) * sun * rut * (1.0 - 0.65 * p);
-                    cr = 0.08 + 0.42 * l_val;
-                    cg = 0.06 + 0.3 * l_val;
-                    cb = 0.07 + 0.26 * l_val;
-                    fade = smooth(LOG_H + 10.0, LOG_H - 8.0, y);
-                    floor = 0.05;
-                } else if m == BELT {
-                    let h = smooth(130.0, 190.0, px);
-                    cr = mix(0.07, 0.1, h);
-                    cg = mix(0.05, 0.1, h);
-                    cb = mix(0.1, 0.17, h);
-                    floor = 0.06;
-                } else if m == TREE {
-                    let rim = noise(px * 0.6, y * 0.6);
-                    cr = 0.06 + 0.06 * rim;
-                    cg = 0.04 + 0.03 * rim;
-                    cb = 0.07 + 0.04 * rim;
-                    floor = 0.03;
-                } else if m == HOUSE || m == PUMP {
-                    let rim = if m == HOUSE && px < 40.8 { 0.18 } else { 0.0 };
-                    cr = 0.07 + rim;
-                    cg = 0.05 + rim * 0.55;
-                    cb = 0.09 + rim * 0.3;
-                    floor = 0.03;
-                } else if m == ROOF {
-                    cr = 0.1;
-                    cg = 0.06;
-                    cb = 0.1;
-                    floor = 0.03;
+                    fade = fade_row;
                 } else if m == PANE {
-                    let g = 0.88 + 0.12 * (t * 2.3 + px).sin() * (t * 3.7).sin();
+                    let g = 0.88 + 0.12 * fast_sin(t * 2.3 + px) * t_pane;
                     let small = if px < 46.0 { 0.6 } else { 1.0 };
                     cr = g * small;
                     cg = 0.72 * g * small;
@@ -906,11 +999,8 @@ impl StormPlains {
                     floor = 0.3;
                 }
 
-                let e = self.ear[k];
                 if e > 0.0 {
-                    let sd = (px - SUN_X) / 120.0;
-                    let sun_w = (-sd * sd).exp();
-                    let l_val = e * (0.5 + 0.5 * sun_w);
+                    let l_val = e * self.ear_sun_w[x];
                     cr = 0.95 * l_val;
                     cg = 0.68 * l_val;
                     cb = 0.3 * l_val;
@@ -918,47 +1008,47 @@ impl StormPlains {
                     floor = 0.1;
                 }
 
-                let wx = px - pump_x;
-                let wy = y - pump_y;
-                if wx > -4.0 && wx < 7.0 && wy > -4.0 && wy < 4.0 {
-                    let wd = wx.hypot(wy);
-                    if wd < 3.6 && wd > 0.4 && (((wy.atan2(wx) - t * 1.6) * 8.0).cos() > 0.2 || wd < 1.0) {
-                        cr = 0.07;
-                        cg = 0.05;
-                        cb = 0.09;
-                        floor = 0.03;
-                    }
-                    if wy > -1.0 && wy < 0.6 && wx > 2.0 {
-                        cr = 0.07;
-                        cg = 0.05;
-                        cb = 0.09;
-                        floor = 0.03;
+                if in_pump_y {
+                    let wx = px - pump_x;
+                    if wx > -4.0 && wx < 7.0 {
+                        let wy = y - pump_y;
+                        let wd = wx.hypot(wy);
+                        if wd < 3.6 && wd > 0.4 && (fast_cos((wy.atan2(wx) - t * 1.6) * 8.0) > 0.2 || wd < 1.0) {
+                            cr = 0.07;
+                            cg = 0.05;
+                            cb = 0.09;
+                            floor = 0.03;
+                        }
+                        if wy > -1.0 && wy < 0.6 && wx > 2.0 {
+                            cr = 0.07;
+                            cg = 0.05;
+                            cb = 0.09;
+                            floor = 0.03;
+                        }
                     }
                 }
 
-                let lx = px - 50.5;
-                let ly = y - (hw0 + 3.5);
-                if m != PANE && lx * lx + ly * ly < 200.0 {
-                    let lg = (-(lx * lx + ly * ly * 2.0).sqrt() / 3.0).exp() * 0.5;
+                let lg = self.lamp_glow[k];
+                if lg > 0.0 {
                     cr += lg;
                     cg += lg * 0.66;
                     cb += lg * 0.25;
                 }
 
-                if intensity > 0.01 {
+                if has_flash {
                     if let Some(ref fl) = f {
                         let dx = px - fl.cx;
                         let dy = (y - fl.cy) * 1.3;
                         let dist = dx.hypot(dy);
                         let c = if m == SKY { self.cloud[k] } else { 0.0 };
                         let inner = if inside {
-                            (-dist / 14.0).exp() * c * intensity * 2.0
+                            fast_exp(-dist * (1.0 / 14.0)) * c * intensity * 2.0
                         } else {
-                            (-dist / 16.0).exp() * (0.3 + 0.7 * c) * intensity * 1.3
+                            fast_exp(-dist * (1.0 / 16.0)) * (0.3 + 0.7 * c) * intensity * 1.3
                         };
                         let back = if m == SKY {
                             (self.dark[k] * 0.5 + rain * 0.8)
-                                * (-dx.abs() / 34.0).exp()
+                                * fast_exp(-dx.abs() * (1.0 / 34.0))
                                 * intensity
                                 * if inside { 0.5 } else { 1.0 }
                         } else {
@@ -978,7 +1068,7 @@ impl StormPlains {
                                 let d = self.bolts[bi].field[k];
                                 if d < 12.0 && (c < 0.6 || y > BASE_F - 1.0) {
                                     let core = smooth(1.1, 0.35, d) * fl.bolt_on;
-                                    let glow = ((-d / 2.0).exp() * 0.55 + (-d / 7.0).exp() * 0.2) * fl.bolt_on;
+                                    let glow = (fast_exp(-d * 0.5) * 0.55 + fast_exp(-d * (1.0 / 7.0)) * 0.2) * fl.bolt_on;
                                     cr += core + glow * 0.75;
                                     cg += core + glow * 0.72;
                                     cb += core + glow;
@@ -990,10 +1080,12 @@ impl StormPlains {
 
                 let off = k * 4;
                 if e < 0.0 {
-                    cells[off] = 0;
-                    cells[off + 1] = STALK_RGB[0];
-                    cells[off + 2] = STALK_RGB[1];
-                    cells[off + 3] = STALK_RGB[2];
+                    unsafe {
+                        *cells.get_unchecked_mut(off) = 0;
+                        *cells.get_unchecked_mut(off + 1) = STALK_RGB[0];
+                        *cells.get_unchecked_mut(off + 2) = STALK_RGB[1];
+                        *cells.get_unchecked_mut(off + 3) = STALK_RGB[2];
+                    }
                     continue;
                 }
 
@@ -1001,18 +1093,22 @@ impl StormPlains {
                 let level = clamp01(floor + (1.0 - floor) * peak * 0.97 + self.jit[k]) * fade;
                 let step = (level * 3.0 + BAYER[(r & 3) * 4 + (x & 3)]).round().clamp(0.0, 3.0) as usize;
                 if step == 0 {
-                    cells[off] = 255;
-                    cells[off + 1] = 0;
-                    cells[off + 2] = 0;
-                    cells[off + 3] = 0;
+                    unsafe {
+                        *cells.get_unchecked_mut(off) = 255;
+                        *cells.get_unchecked_mut(off + 1) = 0;
+                        *cells.get_unchecked_mut(off + 2) = 0;
+                        *cells.get_unchecked_mut(off + 3) = 0;
+                    }
                 } else {
-                    let want = ((level + 0.04) / COVER[step]).min(1.0);
+                    let want = ((level + 0.04) * INV_COVER[step]).min(1.0);
                     let s = (0.14 + 0.86 * want).min(0.45 + 0.8 * level) / peak;
-                    let rgb = self.lut.nearest_rgb(clamp01(cr * s), clamp01(cg * s), clamp01(cb * s));
-                    cells[off] = (step - 1) as u8;
-                    cells[off + 1] = rgb[0];
-                    cells[off + 2] = rgb[1];
-                    cells[off + 3] = rgb[2];
+                    let rgb = self.lut.nearest_rgb(cr * s, cg * s, cb * s);
+                    unsafe {
+                        *cells.get_unchecked_mut(off) = (step - 1) as u8;
+                        *cells.get_unchecked_mut(off + 1) = rgb[0];
+                        *cells.get_unchecked_mut(off + 2) = rgb[1];
+                        *cells.get_unchecked_mut(off + 3) = rgb[2];
+                    }
                 }
             }
         }

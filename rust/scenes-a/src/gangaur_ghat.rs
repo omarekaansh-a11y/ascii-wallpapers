@@ -1,5 +1,6 @@
 use crate::common::{
-    clamp01, fbm_p, hash, mix, noise_p, smooth, PaletteLut, BAYER, COVER, H, INV_S, N, SCALE, W,
+    clamp01, fast_exp_neg, fast_pow072, fast_sin, fbm_p, hash, mix, noise2, smooth, PaletteLut,
+    BAYER, COVER, H, INV_S, N, SCALE, W,
 };
 
 const PALETTE: [[u8; 3]; 30] = [
@@ -92,6 +93,27 @@ struct Diya {
     dir: f32,
 }
 
+struct StarCell {
+    k: usize,
+    r: usize,
+    x: usize,
+    freq: f32,
+    phase: f32,
+    w: f32,
+}
+
+struct WaterCell {
+    k: usize,
+    r: usize,
+    x: usize,
+    xf: f32,
+    y: f32,
+    v: f32,
+    ym_base: f32,
+    da_base: f32,
+    fade: f32,
+}
+
 pub struct GangaurGhat {
     lut: PaletteLut,
     mat: Vec<u8>,
@@ -99,12 +121,22 @@ pub struct GangaurGhat {
     s_g: Vec<f32>,
     s_b: Vec<f32>,
     flo: Vec<f32>,
+    s_keep_r: Vec<f32>,
+    s_keep_g: Vec<f32>,
+    s_keep_b: Vec<f32>,
     bulbs: Vec<Bulb>,
     diyas: Vec<Diya>,
     dyn_r: Vec<f32>,
     dyn_g: Vec<f32>,
     dyn_b: Vec<f32>,
     dref: Vec<f32>,
+    dyn_mark: Vec<u8>,
+    dref_mark: Vec<u8>,
+    dyn_dirty: Vec<usize>,
+    dref_dirty: Vec<usize>,
+    static_cells: Vec<u8>,
+    stars: Vec<StarCell>,
+    water: Vec<WaterCell>,
 }
 
 impl GangaurGhat {
@@ -574,19 +606,142 @@ impl GangaurGhat {
             });
         }
 
+        let lut = PaletteLut::new(&MATCH_PALETTE);
+        let mut s_keep_r = vec![0.0f32; N];
+        let mut s_keep_g = vec![0.0f32; N];
+        let mut s_keep_b = vec![0.0f32; N];
+        let mut static_cells = vec![255u8; N * 4];
+        let mut stars = Vec::new();
+        let mut water = Vec::new();
+
+        for r in 0..H {
+            let y = (r as f32 + 0.5) * INV_S;
+            let fade_w = smooth(104.0, 86.0, y);
+            let da_base = 0.85 - 0.3 * smooth(HZ, 100.0, y);
+            let v = (y - FAR) / (100.0 - FAR);
+            for x in 0..W {
+                let k = r * W + x;
+                let xf = (x as f32 + 0.5) * INV_S;
+                let sr = s_r[k];
+                let sg = s_g[k];
+                let sb = s_b[k];
+                let sp = sr.max(sg).max(sb);
+                let keep = (0.24 + 0.55 * smooth(0.5, 0.9, sr - sb + 0.6)) * if sp > 1.0 { 1.0 / sp } else { 1.0 };
+                s_keep_r[k] = sr * keep;
+                s_keep_g[k] = sg * keep;
+                s_keep_b[k] = sb * keep;
+
+                let m = mat[k];
+                if m != WATER {
+                    Self::write_ghat_cell(&lut, &mut static_cells, k, r, x, sr, sg, sb, flo[k], 1.0, false);
+                    if m == SKY && y < 48.0 && hash(x as i32, (r * 3 + 11) as i32) > 0.986 {
+                        let dm = ((xf - MOON_X).powi(2) + (y - MOON_Y).powi(2)).sqrt();
+                        let w = smooth(48.0, 18.0, y) * smooth(6.0, 16.0, dm);
+                        if w > 0.0 {
+                            stars.push(StarCell {
+                                k,
+                                r,
+                                x,
+                                freq: 1.2 + hash(x as i32, r as i32) * 2.5,
+                                phase: hash(r as i32, x as i32) * 6.28,
+                                w,
+                            });
+                        }
+                    }
+                } else {
+                    let wl = wl_f(xf);
+                    let d = y - wl;
+                    water.push(WaterCell {
+                        k,
+                        r,
+                        x,
+                        xf,
+                        y,
+                        v,
+                        ym_base: wl - d * 0.92 - 0.6,
+                        da_base,
+                        fade: fade_w,
+                    });
+                }
+            }
+        }
+
         Self {
-            lut: PaletteLut::new(&MATCH_PALETTE),
+            lut,
             mat,
             s_r,
             s_g,
             s_b,
             flo,
+            s_keep_r,
+            s_keep_g,
+            s_keep_b,
             bulbs,
             diyas,
             dyn_r: vec![0.0; N],
             dyn_g: vec![0.0; N],
             dyn_b: vec![0.0; N],
             dref: vec![0.0; N],
+            dyn_mark: vec![0; N],
+            dref_mark: vec![0; N],
+            dyn_dirty: Vec::with_capacity(4096),
+            dref_dirty: Vec::with_capacity(2048),
+            static_cells,
+            stars,
+            water,
+        }
+    }
+
+    #[inline(always)]
+    fn write_ghat_cell(
+        lut: &PaletteLut,
+        cells: &mut [u8],
+        k: usize,
+        r: usize,
+        x: usize,
+        cr: f32,
+        cg: f32,
+        cb: f32,
+        floor: f32,
+        fade: f32,
+        star: bool,
+    ) {
+        let peak = cr.max(cg).max(cb).max(1e-4);
+        let level = clamp01(floor + (1.0 - floor) * fast_pow072(peak) * 0.95) * fade;
+        let step = ((level * 3.0 + BAYER[((r & 3) << 2) | (x & 3)]).round() as i32)
+            .clamp(0, 3) as usize;
+        let off = k * 4;
+        unsafe {
+            if step == 0 {
+                *cells.get_unchecked_mut(off) = 255;
+                *cells.get_unchecked_mut(off + 1) = 0;
+                *cells.get_unchecked_mut(off + 2) = 0;
+                *cells.get_unchecked_mut(off + 3) = 0;
+            } else if star {
+                let [pr, pg, pb] = PALETTE[STAR_IDX];
+                *cells.get_unchecked_mut(off) = (step - 1) as u8;
+                *cells.get_unchecked_mut(off + 1) = pr;
+                *cells.get_unchecked_mut(off + 2) = pg;
+                *cells.get_unchecked_mut(off + 3) = pb;
+            } else {
+                let want = ((level + 0.06) / *COVER.get_unchecked(step)).min(1.0);
+                let s = (*LIFT.get_unchecked(step)).min((0.3 + 0.7 * want) / peak);
+                let [pr, pg, pb] = lut.nearest_rgb(cr * s, cg * s, cb * s);
+                *cells.get_unchecked_mut(off) = (step - 1) as u8;
+                *cells.get_unchecked_mut(off + 1) = pr;
+                *cells.get_unchecked_mut(off + 2) = pg;
+                *cells.get_unchecked_mut(off + 3) = pb;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn mark_dyn(&mut self, k: usize) {
+        unsafe {
+            if *self.dyn_mark.get_unchecked(k) == 0 {
+                *self.dyn_mark.get_unchecked_mut(k) = 1;
+                self.dyn_dirty.push(k);
+            }
         }
     }
 
@@ -597,17 +752,26 @@ impl GangaurGhat {
         let r1 = ((fy + rad) * SCALE).ceil().max(0.0).min(H as f32) as usize;
         let x0 = ((fx - rad) * SCALE).floor().max(0.0).min(W as f32) as usize;
         let x1 = ((fx + rad) * SCALE).ceil().max(0.0).min(W as f32) as usize;
+        let inv_core = 1.0 / core;
+        let inv_halo = 1.0 / halo;
+        let amp18 = 1.8 * amp;
+        let amp03 = 0.3 * amp;
         for r in r0..r1 {
             let dy = (r as f32 + 0.5) * INV_S - fy;
+            let dy2 = dy * dy;
             for x in x0..x1 {
                 let k = r * W + x;
                 let dx = (x as f32 + 0.5) * INV_S - fx;
-                let d = (dx * dx + dy * dy).sqrt();
-                let h = (-((d / core).powi(2))).exp() * 1.8 * amp;
-                let v = (-d / halo).exp() * 0.3 * amp;
-                self.dyn_r[k] += h + v * c[0];
-                self.dyn_g[k] += h * 0.88 + v * c[1];
-                self.dyn_b[k] += h * 0.6 + v * c[2];
+                let d = (dx * dx + dy2).sqrt();
+                let dc = d * inv_core;
+                let h = fast_exp_neg(dc * dc) * amp18;
+                let v = fast_exp_neg(d * inv_halo) * amp03;
+                self.mark_dyn(k);
+                unsafe {
+                    *self.dyn_r.get_unchecked_mut(k) += h + v * c[0];
+                    *self.dyn_g.get_unchecked_mut(k) += h * 0.88 + v * c[1];
+                    *self.dyn_b.get_unchecked_mut(k) += h * 0.6 + v * c[2];
+                }
             }
         }
     }
@@ -617,57 +781,71 @@ impl GangaurGhat {
         let r0 = (y0 * SCALE).floor().max(0.0).min(H as f32) as usize;
         let x0 = ((fx - 3.0 * width - 1.0) * SCALE).floor().max(0.0).min(W as f32) as usize;
         let x1 = ((fx + 3.0 * width + 1.0) * SCALE).ceil().max(0.0).min(W as f32) as usize;
+        let inv_len = 1.0 / len;
+        let inv_w = 1.0 / width;
         for r in r0..H {
             let dy = (r as f32 + 0.5) * INV_S - y0;
-            let a = (-dy / len).exp() * amp * smooth(-0.5, 1.0, dy);
+            let a = fast_exp_neg(dy * inv_len) * amp * smooth(-0.5, 1.0, dy);
             if a < 0.01 {
                 break;
             }
             for x in x0..x1 {
-                let q = ((x as f32 + 0.5) * INV_S - fx) / width;
-                self.dref[r * W + x] += a * (-q * q).exp();
+                let q = ((x as f32 + 0.5) * INV_S - fx) * inv_w;
+                let k = r * W + x;
+                unsafe {
+                    if *self.dref_mark.get_unchecked(k) == 0 {
+                        *self.dref_mark.get_unchecked_mut(k) = 1;
+                        self.dref_dirty.push(k);
+                    }
+                    *self.dref.get_unchecked_mut(k) += a * fast_exp_neg(q * q);
+                }
             }
         }
     }
 
     pub fn render(&mut self, t: f32, cells: &mut [u8]) {
-        self.dyn_r.fill(0.0);
-        self.dyn_g.fill(0.0);
-        self.dyn_b.fill(0.0);
-        self.dref.fill(0.0);
+        cells.copy_from_slice(&self.static_cells);
 
-        for b in &self.bulbs {
-            let x = (b.bx * SCALE).floor() as isize;
-            let r = (b.by * SCALE).floor() as isize;
+        for i in 0..self.bulbs.len() {
+            let b_bx = self.bulbs[i].bx;
+            let b_by = self.bulbs[i].by;
+            let b_ph = self.bulbs[i].ph;
+            let x = (b_bx * SCALE).floor() as isize;
+            let r = (b_by * SCALE).floor() as isize;
             if x < 1 || x >= (W - 1) as isize || r < 1 || r >= (H - 1) as isize {
                 continue;
             }
-            let v = 0.62 + 0.38 * (t * (1.6 + b.ph.rem_euclid(1.7)) + b.ph).sin();
+            let v = 0.62 + 0.38 * fast_sin(t * (1.6 + b_ph.rem_euclid(1.7)) + b_ph);
             let k = r as usize * W + x as usize;
-            self.dyn_r[k] += v * BULB[0];
-            self.dyn_g[k] += v * BULB[1];
-            self.dyn_b[k] += v * BULB[2];
-            for o in [k - 1, k + 1, k - W, k + W] {
-                self.dyn_r[o] += 0.12 * v;
-                self.dyn_g[o] += 0.08 * v;
-                self.dyn_b[o] += 0.03 * v;
+            self.mark_dyn(k);
+            unsafe {
+                *self.dyn_r.get_unchecked_mut(k) += v * BULB[0];
+                *self.dyn_g.get_unchecked_mut(k) += v * BULB[1];
+                *self.dyn_b.get_unchecked_mut(k) += v * BULB[2];
+                for o in [k - 1, k + 1, k - W, k + W] {
+                    self.mark_dyn(o);
+                    *self.dyn_r.get_unchecked_mut(o) += 0.12 * v;
+                    *self.dyn_g.get_unchecked_mut(o) += 0.08 * v;
+                    *self.dyn_b.get_unchecked_mut(o) += 0.03 * v;
+                }
             }
         }
 
-        self.add_glow(GX, 46.5, 0.9, 2.6, 0.85 + 0.15 * (t * 7.0).sin() * (t * 4.3).sin(), FLAME);
+        self.add_glow(GX, 46.5, 0.9, 2.6, 0.85 + 0.15 * fast_sin(t * 7.0) * fast_sin(t * 4.3), FLAME);
 
         for i in 0..self.diyas.len() {
-            let d = &self.diyas[i];
-            let near = (d.y0 - HZ) / (100.0 - HZ);
-            let x = (d.x0 + d.dir * t * (0.35 + 0.8 * near)).rem_euclid(260.0) - 30.0;
-            let y = d.y0 + (1.0 + 1.6 * near) * (x * 0.045 + d.ph).sin();
+            let (d_x0, d_y0, d_ph, d_sz, d_dir) = {
+                let d = &self.diyas[i];
+                (d.x0, d.y0, d.ph, d.sz, d.dir)
+            };
+            let near = (d_y0 - HZ) / (100.0 - HZ);
+            let x = (d_x0 + d_dir * t * (0.35 + 0.8 * near)).rem_euclid(260.0) - 30.0;
+            let y = d_y0 + (1.0 + 1.6 * near) * fast_sin(x * 0.045 + d_ph);
             if x < -3.0 || x > 203.0 || y < wl_f(x) + 1.0 {
                 continue;
             }
-            let fl = 0.78 + 0.22 * (t * 9.0 + d.ph).sin() * (t * 5.3 + d.ph * 2.0).sin();
-            let s = (0.35 + 0.9 * near) * d.sz;
-            let ph = d.ph;
-            let _ = ph;
+            let fl = 0.78 + 0.22 * fast_sin(t * 9.0 + d_ph) * fast_sin(t * 5.3 + d_ph * 2.0);
+            let s = (0.35 + 0.9 * near) * d_sz;
             self.add_glow(x, y - 0.4, 0.5 + 0.45 * s, 0.9 + 1.8 * s, fl * 1.3, FLAME);
             let cr = (y * SCALE).floor() as isize;
             if cr >= 0 && cr < H as isize {
@@ -677,100 +855,102 @@ impl GangaurGhat {
                 let x_b = x_b.clamp(-1, (W - 1) as isize);
                 for xx in x_a..=x_b {
                     let k = cr as usize * W + xx as usize;
-                    self.dyn_r[k] += 0.28 * fl;
-                    self.dyn_g[k] += 0.12 * fl;
-                    self.dyn_b[k] += 0.04 * fl;
+                    self.mark_dyn(k);
+                    unsafe {
+                        *self.dyn_r.get_unchecked_mut(k) += 0.28 * fl;
+                        *self.dyn_g.get_unchecked_mut(k) += 0.12 * fl;
+                        *self.dyn_b.get_unchecked_mut(k) += 0.04 * fl;
+                    }
                 }
             }
             self.add_streak(x, y + 0.6, 0.35 + 0.35 * s, 2.0 + 5.0 * s, 0.55 * fl);
         }
 
-        for r in 0..H {
-            let y = (r as f32 + 0.5) * INV_S;
-            for x in 0..W {
-                let k = r * W + x;
-                let xf = (x as f32 + 0.5) * INV_S;
-                let m = self.mat[k];
-                let mut cr = self.s_r[k];
-                let mut cg = self.s_g[k];
-                let mut cb = self.s_b[k];
-                let mut floor = self.flo[k];
-                let mut fade = 1.0f32;
-                let mut star = false;
-
-                if m == SKY && y < 48.0 && hash(x as i32, (r * 3 + 11) as i32) > 0.986 {
-                    let dm = ((xf - MOON_X).powi(2) + (y - MOON_Y).powi(2)).sqrt();
-                    let tw = (0.45 + 0.4 * (t * (1.2 + hash(x as i32, r as i32) * 2.5) + hash(r as i32, x as i32) * 6.28).sin())
-                        * smooth(48.0, 18.0, y)
-                        * smooth(6.0, 16.0, dm);
-                    if tw > 0.12 {
-                        cr = cr.max(tw * 0.9);
-                        cg = cg.max(tw * 0.92);
-                        cb = cb.max(tw);
-                        star = true;
-                    }
-                } else if m == WATER {
-                    let wl = wl_f(xf);
-                    let d = y - wl;
-                    let v = (y - FAR) / (100.0 - FAR);
-                    let w = 0.6 * noise_p(xf * 0.05 + t * 0.07, y * 0.45 - t * 0.4, 0)
-                        + 0.4 * noise_p(xf * 0.16 - t * 0.13, y * 0.95 - t * 0.85, 0);
-                    let swell = 0.55 + 0.9 * w;
-                    cr = 0.025 * swell;
-                    cg = 0.04 * swell;
-                    cb = 0.12 * swell;
-                    let wx = (noise_p(xf * 0.05 + 7.0, y * 0.35 - t * 0.6, 0) - 0.5) * (1.5 + 4.0 * v);
-                    let wy = (noise_p(xf * 0.09 + 3.0, y * 0.6 - t * 0.9, 0) - 0.5) * (1.0 + 2.5 * v);
-                    let ym = (wl - d * 0.92 - 0.6 + wy) * SCALE;
-                    let sx = (((xf + wx) * SCALE - 0.5).round() as isize).clamp(0, (W - 1) as isize) as usize;
-                    if ym >= 0.0 {
-                        let q = (ym.floor() as usize).min(H - 1) * W + sx;
-                        if self.mat[q] != WATER {
-                            let dash = smooth(0.3, 0.75, noise_p(xf * 0.09 + 3.0, y * 0.9 - t * 1.0, 0));
-                            let da = (0.12 + 0.88 * dash) * (0.85 - 0.3 * smooth(HZ, 100.0, y));
-                            let sp = self.s_r[q].max(self.s_g[q]).max(self.s_b[q]);
-                            let keep = (0.24 + 0.55 * smooth(0.5, 0.9, self.s_r[q] - self.s_b[q] + 0.6)) * if sp > 1.0 { 1.0 / sp } else { 1.0 };
-                            cr += (self.s_r[q] * keep + self.dyn_r[q]) * da;
-                            cg += (self.s_g[q] * keep + self.dyn_g[q]) * da;
-                            cb += (self.s_b[q] * keep + self.dyn_b[q]) * da;
-                        }
-                    }
-                    let fl = self.dref[k] * (0.25 + 1.0 * smooth(0.3, 0.7, w));
-                    cr += fl * FLAME[0];
-                    cg += fl * FLAME[1];
-                    cb += fl * FLAME[2];
-                    floor = 0.12;
-                    fade = smooth(104.0, 86.0, y);
-                }
-
-                cr += self.dyn_r[k];
-                cg += self.dyn_g[k];
-                cb += self.dyn_b[k];
-
-                let peak = cr.max(cg).max(cb).max(1e-4);
-                let level = clamp01(floor + (1.0 - floor) * peak.powf(0.72) * 0.95) * fade;
-                let step = ((level * 3.0 + BAYER[(r & 3) * 4 + (x & 3)]).round() as i32).clamp(0, 3) as usize;
-                let off = k * 4;
-                if step == 0 {
-                    cells[off] = 255;
-                    cells[off + 1] = 0;
-                    cells[off + 2] = 0;
-                    cells[off + 3] = 0;
-                } else {
-                    let idx = if star {
-                        STAR_IDX
-                    } else {
-                        let want = ((level + 0.06) / COVER[step]).min(1.0);
-                        let s = LIFT[step].min((0.3 + 0.7 * want) / peak);
-                        self.lut.nearest(clamp01(cr * s), clamp01(cg * s), clamp01(cb * s)) as usize
-                    };
-                    let [pr, pg, pb] = PALETTE[idx];
-                    cells[off] = (step - 1) as u8;
-                    cells[off + 1] = pr;
-                    cells[off + 2] = pg;
-                    cells[off + 3] = pb;
+        for &k in &self.dyn_dirty {
+            unsafe {
+                if *self.mat.get_unchecked(k) != WATER {
+                    let r = k / W;
+                    let x = k % W;
+                    let cr = *self.s_r.get_unchecked(k) + *self.dyn_r.get_unchecked(k);
+                    let cg = *self.s_g.get_unchecked(k) + *self.dyn_g.get_unchecked(k);
+                    let cb = *self.s_b.get_unchecked(k) + *self.dyn_b.get_unchecked(k);
+                    let fl = *self.flo.get_unchecked(k);
+                    Self::write_ghat_cell(&self.lut, cells, k, r, x, cr, cg, cb, fl, 1.0, false);
                 }
             }
         }
+
+        for st in &self.stars {
+            let tw = (0.45 + 0.4 * fast_sin(t * st.freq + st.phase)) * st.w;
+            if tw > 0.12 {
+                unsafe {
+                    let cr = (*self.s_r.get_unchecked(st.k)).max(tw * 0.9) + *self.dyn_r.get_unchecked(st.k);
+                    let cg = (*self.s_g.get_unchecked(st.k)).max(tw * 0.92) + *self.dyn_g.get_unchecked(st.k);
+                    let cb = (*self.s_b.get_unchecked(st.k)).max(tw) + *self.dyn_b.get_unchecked(st.k);
+                    let fl = *self.flo.get_unchecked(st.k);
+                    Self::write_ghat_cell(&self.lut, cells, st.k, st.r, st.x, cr, cg, cb, fl, 1.0, true);
+                }
+            }
+        }
+
+        let t007 = t * 0.07;
+        let t04 = t * 0.4;
+        let t013 = t * 0.13;
+        let t085 = t * 0.85;
+        let t06 = t * 0.6;
+        let t09 = t * 0.9;
+        let t10 = t * 1.0;
+
+        for wc in &self.water {
+            let xf = wc.xf;
+            let y = wc.y;
+            let v = wc.v;
+            let w = 0.6 * noise2(xf * 0.05 + t007, y * 0.45 - t04)
+                + 0.4 * noise2(xf * 0.16 - t013, y * 0.95 - t085);
+            let swell = 0.55 + 0.9 * w;
+            let mut cr = 0.025 * swell;
+            let mut cg = 0.04 * swell;
+            let mut cb = 0.12 * swell;
+            let wx = (noise2(xf * 0.05 + 7.0, y * 0.35 - t06) - 0.5) * (1.5 + 4.0 * v);
+            let wy = (noise2(xf * 0.09 + 3.0, y * 0.6 - t09) - 0.5) * (1.0 + 2.5 * v);
+            let ym = (wc.ym_base + wy) * SCALE;
+            let sx = (((xf + wx) * SCALE - 0.5).round() as isize).clamp(0, (W - 1) as isize) as usize;
+            if ym >= 0.0 {
+                let q = (ym.floor() as usize).min(H - 1) * W + sx;
+                unsafe {
+                    if *self.mat.get_unchecked(q) != WATER {
+                        let dash = smooth(0.3, 0.75, noise2(xf * 0.09 + 3.0, y * 0.9 - t10));
+                        let da = (0.12 + 0.88 * dash) * wc.da_base;
+                        cr += (*self.s_keep_r.get_unchecked(q) + *self.dyn_r.get_unchecked(q)) * da;
+                        cg += (*self.s_keep_g.get_unchecked(q) + *self.dyn_g.get_unchecked(q)) * da;
+                        cb += (*self.s_keep_b.get_unchecked(q) + *self.dyn_b.get_unchecked(q)) * da;
+                    }
+                }
+            }
+            unsafe {
+                let fl = *self.dref.get_unchecked(wc.k) * (0.25 + 1.0 * smooth(0.3, 0.7, w));
+                cr += fl * FLAME[0] + *self.dyn_r.get_unchecked(wc.k);
+                cg += fl * FLAME[1] + *self.dyn_g.get_unchecked(wc.k);
+                cb += fl * FLAME[2] + *self.dyn_b.get_unchecked(wc.k);
+            }
+            Self::write_ghat_cell(&self.lut, cells, wc.k, wc.r, wc.x, cr, cg, cb, 0.12, wc.fade, false);
+        }
+
+        for &k in &self.dyn_dirty {
+            unsafe {
+                *self.dyn_r.get_unchecked_mut(k) = 0.0;
+                *self.dyn_g.get_unchecked_mut(k) = 0.0;
+                *self.dyn_b.get_unchecked_mut(k) = 0.0;
+                *self.dyn_mark.get_unchecked_mut(k) = 0;
+            }
+        }
+        self.dyn_dirty.clear();
+        for &k in &self.dref_dirty {
+            unsafe {
+                *self.dref.get_unchecked_mut(k) = 0.0;
+                *self.dref_mark.get_unchecked_mut(k) = 0;
+            }
+        }
+        self.dref_dirty.clear();
     }
 }

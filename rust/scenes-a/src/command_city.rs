@@ -1,5 +1,6 @@
 use crate::common::{
-    clamp01, fbm_p, hash, noise_p, smooth, PaletteLut, BAYER, COVER, H, INV_S, N, SCALE, W,
+    clamp01, fast_pow085, fast_sin, fbm_p, hash, noise2, smooth, PaletteLut, BAYER, COVER, H,
+    INV_S, N, SCALE, W,
 };
 
 const PALETTE: [[u8; 3]; 29] = [
@@ -74,18 +75,22 @@ pub struct CommandCity {
     lut: PaletteLut,
     g_u: Vec<f32>,
     g_v: Vec<f32>,
-    glow: Vec<f32>,
     base_r: Vec<f32>,
     base_g: Vec<f32>,
     base_b: Vec<f32>,
     floors: Vec<f32>,
     inks: Vec<f32>,
-    road: Vec<f32>,
-    r_p: Vec<f32>,
-    r_l: Vec<f32>,
+    road_active: Vec<u8>,
+    road_dir_pos: Vec<u8>,
+    road_p_off: Vec<f32>,
+    road_sp: Vec<f32>,
+    road_w: Vec<f32>,
     water: Vec<f32>,
     blink: Vec<u8>,
+    blink_phase: Vec<f32>,
     mist: Vec<f32>,
+    mist_w: Vec<f32>,
+    mist_lit: Vec<f32>,
 }
 
 impl CommandCity {
@@ -549,105 +554,155 @@ impl CommandCity {
             }
         }
 
+        let mut road_active = vec![0u8; N];
+        let mut road_dir_pos = vec![0u8; N];
+        let mut road_p_off = vec![0.0f32; N];
+        let mut road_sp = vec![0.0f32; N];
+        let mut road_w = vec![0.0f32; N];
+        let mut blink_phase = vec![0.0f32; N];
+        let mut mist_w = vec![0.0f32; N];
+        let mut mist_lit = vec![0.0f32; N];
+
+        for y in 0..H {
+            for x in 0..W {
+                let k = y * W + x;
+                let rd = road[k];
+                if rd > 0.3 {
+                    road_active[k] = 1;
+                    let l = r_l[k];
+                    let dir_pos = l > 0.0;
+                    road_dir_pos[k] = if dir_pos { 1 } else { 0 };
+                    let dir_i = if dir_pos { 1i32 } else { -1i32 };
+                    let lane = (l.abs() / 1.3).floor() as i32;
+                    let off = hash(lane, dir_i + 5) * 40.0;
+                    road_p_off[k] = r_p[k] + off;
+                    road_sp[k] = 7.0 + 3.0 * hash(lane, dir_i + 9);
+                    road_w[k] = smooth(0.3, 0.75, rd);
+                }
+                blink_phase[k] = x as f32 * INV_S * 1.7 + y as f32 * INV_S * 0.9;
+                mist_w[k] = 0.36 - 0.18 * rd;
+                mist_lit[k] = 0.2 + glow[k] * 0.6;
+            }
+        }
+
         Self {
             lut: PaletteLut::new(&PALETTE),
             g_u,
             g_v,
-            glow,
             base_r,
             base_g,
             base_b,
             floors,
             inks,
-            road,
-            r_p,
-            r_l,
+            road_active,
+            road_dir_pos,
+            road_p_off,
+            road_sp,
+            road_w,
             water,
             blink,
+            blink_phase,
             mist,
+            mist_w,
+            mist_lit,
         }
     }
 
     pub fn render(&mut self, t: f32, cells: &mut [u8]) {
         let drift = t * 2.2;
+        let mut mist_ix = [0usize; W];
+        let mut mist_ix1 = [0usize; W];
+        let mut mist_fx = [0.0f32; W];
+        for x in 0..W {
+            let sx = (x as f32 + 0.5) * INV_S + drift;
+            let fl = sx.floor();
+            let ix = (fl as isize).rem_euclid(MW as isize) as usize;
+            mist_ix[x] = ix;
+            mist_ix1[x] = (ix + 1) % MW;
+            mist_fx[x] = sx - fl;
+        }
+        let t07 = t * 0.7;
+        let t03 = t * 0.3;
+        let t08 = t * 0.8;
+
         for y in 0..H {
+            let mist_row = y * MW;
+            let bayer_row = (y & 3) << 2;
             for x in 0..W {
                 let k = y * W + x;
-                let mut cr = self.base_r[k];
-                let mut cg = self.base_g[k];
-                let mut cb = self.base_b[k];
-                let mut floor = self.floors[k];
-                let mut ink = self.inks[k];
+                unsafe {
+                    let mut cr = *self.base_r.get_unchecked(k);
+                    let mut cg = *self.base_g.get_unchecked(k);
+                    let mut cb = *self.base_b.get_unchecked(k);
+                    let mut floor = *self.floors.get_unchecked(k);
+                    let mut ink = *self.inks.get_unchecked(k);
 
-                let rd = self.road[k];
-                if rd > 0.3 {
-                    let l = self.r_l[k];
-                    let dir = if l > 0.0 { 1.0 } else { -1.0 };
-                    let lane = (l.abs() / 1.3).floor() as i32;
-                    let off = hash(lane, dir as i32 + 5) * 40.0;
-                    let sp = 7.0 + 3.0 * hash(lane, dir as i32 + 9);
-                    let ph = (self.r_p[k] - dir * t * sp + off).rem_euclid(13.0);
-                    let len = 7.0;
-                    if ph < len {
-                        let a = if dir > 0.0 { ph / len } else { 1.0 - ph / len };
-                        let b = (a * a * 1.3).min(1.0) * smooth(0.3, 0.75, rd);
-                        if dir > 0.0 {
-                            cr += (1.0 - cr) * b;
-                            cg += (0.97 - cg) * b;
-                            cb += (0.9 - cb) * b;
-                        } else {
-                            cr += (1.0 - cr) * b;
-                            cg += (0.34 - cg) * b;
-                            cb += (0.2 - cb) * b;
+                    if *self.road_active.get_unchecked(k) != 0 {
+                        let dir_pos = *self.road_dir_pos.get_unchecked(k) != 0;
+                        let dir = if dir_pos { 1.0f32 } else { -1.0f32 };
+                        let ph = (*self.road_p_off.get_unchecked(k) - dir * t * *self.road_sp.get_unchecked(k)).rem_euclid(13.0);
+                        if ph < 7.0 {
+                            let a = if dir_pos { ph * (1.0 / 7.0) } else { 1.0 - ph * (1.0 / 7.0) };
+                            let b = (a * a * 1.3).min(1.0) * *self.road_w.get_unchecked(k);
+                            if dir_pos {
+                                cr += (1.0 - cr) * b;
+                                cg += (0.97 - cg) * b;
+                                cb += (0.9 - cb) * b;
+                            } else {
+                                cr += (1.0 - cr) * b;
+                                cg += (0.34 - cg) * b;
+                                cb += (0.2 - cb) * b;
+                            }
                         }
                     }
-                }
-                if self.water[k] > 0.0 {
-                    let w = noise_p(self.g_u[k] * 0.45 + t * 0.3, self.g_v[k] * 1.2 - t * 0.8, 0);
-                    let sh = smooth(0.58, 0.85, w) * self.water[k] * 0.75;
-                    cr += sh * 0.9;
-                    cg += sh * 0.88;
-                    cb += sh * 0.84;
-                }
-                if self.blink[k] != 0 {
-                    let on = if (t * 0.7 + x as f32 * INV_S * 1.7 + y as f32 * INV_S * 0.9).sin() > -0.2 { 1.0 } else { 0.15 };
-                    cr *= on;
-                    cg *= on;
-                    cb *= on;
-                }
-                let sx = (x as f32 + 0.5) * INV_S + drift;
-                let ix = (sx.floor() as isize).rem_euclid(MW as isize) as usize;
-                let fx = sx - sx.floor();
-                let m0 = self.mist[y * MW + ix];
-                let m1 = self.mist[y * MW + (ix + 1) % MW];
-                let m = (m0 + (m1 - m0) * fx) * (0.36 - 0.18 * self.road[k]);
-                if m > 0.005 {
-                    let lit = 0.2 + self.glow[k] * 0.6;
-                    cr = cr * (1.0 - m) + m * (lit + 0.1);
-                    cg = cg * (1.0 - m) + m * (lit * 0.85 + 0.1);
-                    cb = cb * (1.0 - m) + m * (lit * 0.7 + 0.11);
-                    floor += m * 0.3;
-                    ink += (0.6 - ink) * m * 1.5;
-                }
+                    let wat = *self.water.get_unchecked(k);
+                    if wat > 0.0 {
+                        let w = noise2(*self.g_u.get_unchecked(k) * 0.45 + t03, *self.g_v.get_unchecked(k) * 1.2 - t08);
+                        let sh = smooth(0.58, 0.85, w) * wat * 0.75;
+                        cr += sh * 0.9;
+                        cg += sh * 0.88;
+                        cb += sh * 0.84;
+                    }
+                    if *self.blink.get_unchecked(k) != 0 {
+                        let on = if fast_sin(t07 + *self.blink_phase.get_unchecked(k)) > -0.2 { 1.0 } else { 0.15 };
+                        cr *= on;
+                        cg *= on;
+                        cb *= on;
+                    }
+                    let ix = *mist_ix.get_unchecked(x);
+                    let ix1 = *mist_ix1.get_unchecked(x);
+                    let fx = *mist_fx.get_unchecked(x);
+                    let m0 = *self.mist.get_unchecked(mist_row + ix);
+                    let m1 = *self.mist.get_unchecked(mist_row + ix1);
+                    let m = (m0 + (m1 - m0) * fx) * *self.mist_w.get_unchecked(k);
+                    if m > 0.005 {
+                        let lit = *self.mist_lit.get_unchecked(k);
+                        cr = cr * (1.0 - m) + m * (lit + 0.1);
+                        cg = cg * (1.0 - m) + m * (lit * 0.85 + 0.1);
+                        cb = cb * (1.0 - m) + m * (lit * 0.7 + 0.11);
+                        floor += m * 0.3;
+                        ink += (0.6 - ink) * m * 1.5;
+                    }
 
-                let peak = cr.max(cg).max(cb).max(1e-4);
-                let level = clamp01(floor + (1.0 - floor) * peak.powf(0.85) * 0.95);
-                let step = ((level * 3.0 + BAYER[(y & 3) * 4 + (x & 3)]).round() as i32).clamp(0, 3) as usize;
-                let out_off = k * 4;
-                if step == 0 {
-                    cells[out_off] = 255;
-                    cells[out_off + 1] = 0;
-                    cells[out_off + 2] = 0;
-                    cells[out_off + 3] = 0;
-                } else {
-                    let want = ((level + 0.06) / COVER[step]).min(1.0);
-                    let s = ((0.3 + 0.7 * want) / peak) * ink;
-                    let idx = self.lut.nearest(clamp01(cr * s), clamp01(cg * s), clamp01(cb * s)) as usize;
-                    let [pr, pg, pb] = PALETTE[idx];
-                    cells[out_off] = (step - 1) as u8;
-                    cells[out_off + 1] = pr;
-                    cells[out_off + 2] = pg;
-                    cells[out_off + 3] = pb;
+                    let peak = cr.max(cg).max(cb).max(1e-4);
+                    let level = clamp01(floor + (1.0 - floor) * fast_pow085(peak) * 0.95);
+                    let step = ((level * 3.0 + *BAYER.get_unchecked(bayer_row | (x & 3))).round() as i32)
+                        .clamp(0, 3) as usize;
+                    let out_off = k * 4;
+                    if step == 0 {
+                        *cells.get_unchecked_mut(out_off) = 255;
+                        *cells.get_unchecked_mut(out_off + 1) = 0;
+                        *cells.get_unchecked_mut(out_off + 2) = 0;
+                        *cells.get_unchecked_mut(out_off + 3) = 0;
+                    } else {
+                        let want = ((level + 0.06) / *COVER.get_unchecked(step)).min(1.0);
+                        let s = ((0.3 + 0.7 * want) / peak) * ink;
+                        let [pr, pg, pb] = self.lut.nearest_rgb(cr * s, cg * s, cb * s);
+                        *cells.get_unchecked_mut(out_off) = (step - 1) as u8;
+                        *cells.get_unchecked_mut(out_off + 1) = pr;
+                        *cells.get_unchecked_mut(out_off + 2) = pg;
+                        *cells.get_unchecked_mut(out_off + 3) = pb;
+                    }
                 }
             }
         }

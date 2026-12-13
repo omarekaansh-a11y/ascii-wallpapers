@@ -1,6 +1,6 @@
 use crate::common::{
-    clamp01, fbm, fbm_wrap, hash, mix, noise, smooth, write_halftone, PaletteLut, H, INV_S, N,
-    SCALE, W,
+    clamp01, fast_exp, fast_sin, fbm, fbm_wrap, hash, mix, noise, smooth, write_halftone_fast,
+    PaletteLut, PowLut, H, INV_S, N, SCALE, W,
 };
 
 const LOG_W: f32 = 200.0;
@@ -134,11 +134,19 @@ struct SnowLayer {
 
 pub struct SnowTrain {
     lut: PaletteLut,
+    pow_lut: PowLut,
     kind: Vec<u8>,
     br: Vec<f32>,
     bg: Vec<f32>,
     bb: Vec<f32>,
     flo: Vec<f32>,
+    static_cells: Vec<u8>,
+    sky_near: Vec<f32>,
+    moon_face: Vec<f32>,
+    moon_sm: Vec<f32>,
+    stars: Vec<(usize, f32, f32, f32)>,
+    river_road: Vec<f32>,
+    river_lit_env: Vec<f32>,
     chimneys: Vec<(f32, f32)>,
     cloud: Vec<f32>,
     layers: Vec<SnowLayer>,
@@ -530,13 +538,64 @@ impl SnowTrain {
             })
             .collect();
 
+        let lut = PaletteLut::new(&PALETTE);
+        let pow_lut = PowLut::new(0.85, 0.95);
+        let mut static_cells = vec![0u8; N * 4];
+        let mut sky_near = vec![0.0f32; N];
+        let mut moon_face = vec![0.0f32; N];
+        let mut moon_sm = vec![0.0f32; N];
+        let mut stars = Vec::new();
+        let mut river_road = vec![0.0f32; N];
+        let mut river_lit_env = vec![0.0f32; N];
+
+        for r in 0..H {
+            let y = (r as f32 + 0.5) * INV_S;
+            let fade = if y > 92.0 {
+                smooth(LOG_H + 2.0, LOG_H - 8.0, y)
+            } else {
+                1.0
+            };
+            for x in 0..W {
+                let px = (x as f32 + 0.5) * INV_S;
+                let k = r * W + x;
+                let m = kind[k];
+                write_halftone_fast(&mut static_cells, &lut, &pow_lut, k, r, x, br[k], bg[k], bb[k], flo[k], fade, false);
+                if m == SKY {
+                    let dm = (px - MOON_X).hypot(y - MOON_Y);
+                    sky_near[k] = (-dm / 24.0).exp();
+                    if dm < MOON_R {
+                        moon_face[k] = 0.84 + 0.16 * fbm(px * 0.45, y * 0.45, 2);
+                        moon_sm[k] = smooth(MOON_R, MOON_R - 1.0, dm);
+                    } else if hash(x as i32, r as i32 * 3 + 11) > 0.984 {
+                        let freq = 1.5 + hash(x as i32, r as i32) * 3.0;
+                        let phase = hash(r as i32, x as i32) * 6.28;
+                        let falloff = smooth(48.0, 18.0, y);
+                        stars.push((k, freq, phase, falloff));
+                    }
+                } else if m == RIVER {
+                    let rd = (px - MOON_X) / 5.0;
+                    river_road[k] = (-rd * rd).exp();
+                    river_lit_env[k] = (0.35 + 0.65 * noise(px * 0.5, y * 1.8))
+                        * smooth(river_w(px) + 0.3, 0.5, (y - river_y(px)).abs());
+                }
+            }
+        }
+
         Self {
-            lut: PaletteLut::new(&PALETTE),
+            lut,
+            pow_lut,
             kind,
             br,
             bg,
             bb,
             flo,
+            static_cells,
+            sky_near,
+            moon_face,
+            moon_sm,
+            stars,
+            river_road,
+            river_lit_env,
             chimneys,
             cloud,
             layers,
@@ -567,7 +626,7 @@ impl SnowTrain {
             let buf = if l.front { &mut self.front } else { &mut self.back };
             for s in &l.seeds {
                 let y = (s.y0 + l.fall * s.sp * t).rem_euclid(LOG_H + 6.0) - 3.0;
-                let x = s.x0 - 0.4 * l.fall * s.sp * t + l.sway * (t * 0.9 * s.sp + s.ph).sin();
+                let x = s.x0 - 0.4 * l.fall * s.sp * t + l.sway * fast_sin(t * 0.9 * s.sp + s.ph);
                 let xi = (x * SCALE).round() as i32;
                 let ri = (y * SCALE).round() as i32;
                 Self::put_flake(buf, xi, ri, l.v);
@@ -580,47 +639,105 @@ impl SnowTrain {
             }
         }
 
+        let t3_i = (t * 3.0) as i32;
+        let beam_active_global = f_pos < MOUTH + 30.0;
+        let lx = f_pos.min(176.0);
+        let lamp_vis = if f_pos < 177.0 { 1.0 } else { 0.0 };
+        let f_pos_lt_mouth = if f_pos < MOUTH { 1.0 } else { 0.0 };
+        let mut ch_row: [(f32, f32, f32); 16] = [(0.0, 0.0, 0.0); 16];
+
         for r in 0..H {
             let y = (r as f32 + 0.5) * INV_S;
+            let fade = if y > 92.0 {
+                smooth(LOG_H + 2.0, LOG_H - 8.0, y)
+            } else {
+                1.0
+            };
+            let in_train_y = y >= ROOF_F && y < 49.0;
+            let ly = if in_train_y { (y - ROOF_F).floor() as i32 } else { 0 };
+            let in_beam_y = beam_active_global && y > 28.0 && y < 66.0;
+            let in_spill_y = y > 34.0 && y < 52.0;
+            let spill_y_fac = if y >= 49.0 && y < 50.0 {
+                0.35
+            } else if y < ROOF_F {
+                fast_exp(-(ROOF_F - y) * (1.0 / 2.2)) * 0.12
+            } else {
+                0.0
+            };
+            let in_chim_y = y > 24.0 && y < 80.0;
+            let mut n_ch = 0usize;
+            if in_chim_y {
+                for &(sx, sy) in &self.chimneys {
+                    let up = sy - y;
+                    if up >= 0.0 && up <= 30.0 {
+                        let cx = sx - up * 0.3 - up * up * 0.012
+                            + 2.4 * (noise(up * 0.15 - t * 0.6, sx) - 0.5) * (up * (1.0 / 6.0)).min(1.0);
+                        let inv_wd = 1.0 / (0.9 + up * 0.2);
+                        let up_exp = fast_exp(-up * (1.0 / 13.0));
+                        ch_row[n_ch] = (cx, inv_wd, up_exp);
+                        n_ch += 1;
+                    }
+                }
+            }
+            let dy_lamp = y - LAMP_Y - 0.5;
+            let r_lt_ch = r < CH;
+            let row_cw = r * CW;
+
             for x in 0..W {
-                let px = (x as f32 + 0.5) * INV_S;
                 let k = r * W + x;
                 let m = self.kind[k];
+                let flake_front = self.front[k];
+                let flake_back = if m == SKY || m == FAR { self.back[k] } else { 0.0 };
+                let flake = flake_front.max(flake_back);
+                let px = (x as f32 + 0.5) * INV_S;
+                let u = px - f_pos;
+                let may_train = in_train_y && u >= 0.0 && u < LEN && px < MOUTH && (m == SKY || m == FAR || m == MOUTH_K);
+                let may_beam = in_beam_y && m != FRONT && !(m == STONE && px >= 174.0) && (px < lx + 12.0);
+                let may_spill = in_spill_y && px < MOUTH && spill_y_fac > 0.0 && u >= -2.0 && u < LEN + 2.0;
+                let may_chim = n_ch > 0 && px > 70.0 && px < 152.0;
+
+                if m != SKY
+                    && m != RIVER
+                    && m != PANE
+                    && flake == 0.0
+                    && !may_train
+                    && !may_beam
+                    && !may_spill
+                    && !may_chim
+                {
+                    let off = k * 4;
+                    unsafe {
+                        let dst = cells.as_mut_ptr().add(off);
+                        let src = self.static_cells.as_ptr().add(off);
+                        core::ptr::copy_nonoverlapping(src, dst, 4);
+                    }
+                    continue;
+                }
                 let mut cr = self.br[k];
                 let mut cg = self.bg[k];
                 let mut cbl = self.bb[k];
                 let mut floor = self.flo[k];
-                let mut fade = 1.0f32;
 
                 if m == SKY {
-                    let dmx = px - MOON_X;
-                    let dmy = y - MOON_Y;
-                    let dm = dmx.hypot(dmy);
                     let mut c = 0.0f32;
-                    if r < CH {
+                    if r_lt_ch {
                         let sx = px + drift;
                         let ix_f = sx.floor();
                         let fx = sx - ix_f;
                         let ix = (ix_f as i32).rem_euclid(CW as i32) as usize;
-                        let i0 = r * CW + ix;
-                        let i1 = r * CW + ((ix + 1) % CW);
+                        let i0 = row_cw + ix;
+                        let i1 = row_cw + if ix + 1 < CW { ix + 1 } else { 0 };
                         c = self.cloud[i0] + (self.cloud[i1] - self.cloud[i0]) * fx;
                     }
-                    if dm < MOON_R {
-                        let face = 0.84 + 0.16 * fbm(px * 0.45, y * 0.45, 2);
-                        let a = (1.0 - c * 0.55) * smooth(MOON_R, MOON_R - 1.0, dm);
+                    if self.moon_sm[k] > 0.0 {
+                        let face = self.moon_face[k];
+                        let a = (1.0 - c * 0.55) * self.moon_sm[k];
                         cr = mix(cr, 0.97 * face, a);
                         cg = mix(cg, 0.97 * face, a);
                         cbl = mix(cbl, 1.0 * face, a);
-                    } else if c < 0.1 && hash(x as i32, r as i32 * 3 + 11) > 0.984 {
-                        let tw = 0.6 + 0.4 * (t * (1.5 + hash(x as i32, r as i32) * 3.0) + hash(r as i32, x as i32) * 6.28).sin();
-                        let s = (0.45 + 0.5 * tw) * smooth(48.0, 18.0, y);
-                        cr = cr.max(s * 0.9);
-                        cg = cg.max(s * 0.93);
-                        cbl = cbl.max(s);
                     }
                     if c > 0.01 {
-                        let near = (-dm / 24.0).exp();
+                        let near = self.sky_near[k];
                         let b = 0.35 + 0.9 * near;
                         let a = c * (0.6 + 0.35 * near);
                         cr = mix(cr, 0.32 * b + 0.06, a);
@@ -628,38 +745,34 @@ impl SnowTrain {
                         cbl = mix(cbl, 0.52 * b + 0.12, a);
                     }
                 } else if m == RIVER {
-                    let rd = (px - MOON_X) / 5.0;
-                    let road = (-rd * rd).exp();
-                    let spark = if hash(x as i32 * 7 + (t * 3.0) as i32, r as i32 * 5) > 0.93 { 1.0 } else { 0.0 };
-                    cr += road * (0.25 + 0.6 * spark);
+                    let road = self.river_road[k];
+                    let spark = if hash(x as i32 * 7 + t3_i, r as i32 * 5) > 0.93 { 1.0 } else { 0.0 };
+                    let rv = road * (0.25 + 0.6 * spark);
+                    cr += rv;
                     cg += road * (0.28 + 0.6 * spark);
                     cbl += road * (0.32 + 0.6 * spark);
                     let u = px - f_pos;
                     if px < MOUTH {
                         let pane = if (u - 30.0).rem_euclid(4.0) < 2.6 { 1.0 } else { 0.25 };
-                        let lit = windows(u)
-                            * pane
-                            * (0.35 + 0.65 * noise(px * 0.5, y * 1.8))
-                            * smooth(river_w(px) + 0.3, 0.5, (y - river_y(px)).abs());
+                        let lit = windows(u) * pane * self.river_lit_env[k];
                         cr += 0.95 * lit;
                         cg += 0.6 * lit;
                         cbl += 0.22 * lit;
-                        let ld = (u + 10.0) / 9.0;
-                        let lamp = (-ld * ld).exp() * 0.5 * if f_pos < MOUTH { 1.0 } else { 0.0 };
+                        let ld = (u + 10.0) * (1.0 / 9.0);
+                        let lamp = fast_exp(-ld * ld) * 0.5 * f_pos_lt_mouth;
                         cr += lamp;
                         cg += lamp * 0.9;
                         cbl += lamp * 0.7;
                     }
                 } else if m == PANE {
-                    let g = 0.85 + 0.15 * (t * 2.3 + px * 1.7).sin();
+                    let g = 0.85 + 0.15 * fast_sin(t * 2.3 + px * 1.7);
                     cr = g;
                     cg = 0.72 * g;
                     cbl = 0.32 * g;
                 }
 
                 let u = px - f_pos;
-                if y >= ROOF_F && y < 49.0 && u >= 0.0 && u < LEN && px < MOUTH && (m == SKY || m == FAR || m == MOUTH_K) {
-                    let ly = (y - ROOF_F).floor() as i32;
+                if in_train_y && u >= 0.0 && u < LEN && px < MOUTH && (m == SKY || m == FAR || m == MOUTH_K) {
                     let mut tr = -1.0f32;
                     let mut tg = 0.0f32;
                     let mut tb = 0.0f32;
@@ -716,10 +829,10 @@ impl SnowTrain {
                                     tb = 0.9;
                                 }
                             } else if (ly == 2 || ly == 3) && c >= 2.0 && c < 22.0 && (c - 2.0) % 4.0 < 2.6 {
-                                let wi = ((u - 28.0) / 4.0).floor() as i32;
+                                let wi = ((u - 28.0) * 0.25).floor() as i32;
                                 let dim = if hash(wi, 5) < 0.12 { 0.45 } else { 1.0 };
                                 let who = if hash(wi, 6) < 0.3 && ly == 3 && (c - 2.0) % 4.0 < 1.3 { 0.55 } else { 1.0 };
-                                let g = (0.9 + 0.1 * (t * 1.3 + wi as f32).sin()) * dim * who;
+                                let g = (0.9 + 0.1 * fast_sin(t * 1.3 + wi as f32)) * dim * who;
                                 tr = g;
                                 tg = 0.72 * g;
                                 tb = 0.34 * g;
@@ -753,21 +866,20 @@ impl SnowTrain {
                 }
 
                 let mut beam = 0.0f32;
-                if f_pos < MOUTH + 30.0 && y > 28.0 && y < 66.0 && m != FRONT && !(m == STONE && px >= 174.0) {
-                    let lx = f_pos.min(176.0);
+                if in_beam_y && m != FRONT && !(m == STONE && px >= 174.0) {
                     let a = lx - px;
                     if a > 0.0 {
                         let sp = 0.8 + a * 0.2;
                         let py = y - LAMP_Y - 0.5 - a * 0.03;
                         let p1 = py / sp;
                         let p2 = py / (sp * 2.6);
-                        beam = (-a / 60.0).exp() * ((-p1 * p1).exp() + 0.18 * (-p2 * p2).exp()) * (1.0 - (-a / 2.0).exp());
+                        beam = fast_exp(-a * (1.0 / 60.0))
+                            * (fast_exp(-p1 * p1) + 0.18 * fast_exp(-p2 * p2))
+                            * (1.0 - fast_exp(-a * 0.5));
                     }
-                    let dx = px - f_pos;
-                    let dy = y - LAMP_Y - 0.5;
-                    let d = dx.hypot(dy);
-                    let glow = if f_pos < 177.0 {
-                        (-d / 1.6).exp() * 0.8 + (-d / 7.0).exp() * 0.25
+                    let glow = if lamp_vis > 0.0 {
+                        let d = (px - f_pos).hypot(dy_lamp);
+                        fast_exp(-d * (1.0 / 1.6)) * 0.8 + fast_exp(-d * (1.0 / 7.0)) * 0.25
                     } else {
                         0.0
                     };
@@ -778,36 +890,23 @@ impl SnowTrain {
                 }
 
                 let mut spill = 0.0f32;
-                if y > 34.0 && y < 52.0 && px < MOUTH {
+                if in_spill_y && px < MOUTH && spill_y_fac > 0.0 {
                     let wu = windows(u) + 0.5 * (windows(u - 2.0) + windows(u + 2.0));
                     if wu > 0.0 {
-                        spill = wu
-                            * if y >= 49.0 && y < 50.0 {
-                                0.35
-                            } else if y < ROOF_F {
-                                (-(ROOF_F - y) / 2.2).exp() * 0.12
-                            } else {
-                                0.0
-                            };
+                        spill = wu * spill_y_fac;
                         cr += spill;
                         cg += spill * 0.62;
                         cbl += spill * 0.26;
                     }
                 }
 
-                if px > 70.0 && px < 152.0 && y > 24.0 && y < 80.0 {
+                if n_ch > 0 && px > 70.0 && px < 152.0 {
                     let mut s = 0.0f32;
-                    for &(sx, sy) in &self.chimneys {
-                        let up = sy - y;
-                        if up < 0.0 || up > 30.0 {
-                            continue;
-                        }
-                        let cx = sx - up * 0.3 - up * up * 0.012
-                            + 2.4 * (noise(up * 0.15 - t * 0.6, sx) - 0.5) * (up / 6.0).min(1.0);
-                        let wd = 0.9 + up * 0.2;
-                        let n = 0.45 + 0.55 * noise(px * 0.22 + t * 0.4, y * 0.3 + t * 0.9);
-                        let dxw = (px - cx) / wd;
-                        s += (-dxw * dxw).exp() * (-up / 13.0).exp() * n;
+                    let n_val = 0.45 + 0.55 * noise(px * 0.22 + t * 0.4, y * 0.3 + t * 0.9);
+                    for ci in 0..n_ch {
+                        let (cx, inv_wd, up_exp) = ch_row[ci];
+                        let dxw = (px - cx) * inv_wd;
+                        s += fast_exp(-dxw * dxw) * up_exp * n_val;
                     }
                     if s > 0.01 {
                         let a = (s * 1.4).min(0.8);
@@ -817,10 +916,6 @@ impl SnowTrain {
                     }
                 }
 
-                let mut flake = if m == SKY || m == FAR { self.back[k] } else { 0.0 };
-                if self.front[k] > flake {
-                    flake = self.front[k];
-                }
                 if flake > 0.0 {
                     let hot = beam * 4.0 + spill * 3.0;
                     cr += flake * (0.62 + hot);
@@ -828,10 +923,37 @@ impl SnowTrain {
                     cbl += flake * (0.82 + hot * 0.6);
                 }
 
-                if y > 92.0 {
-                    fade = smooth(LOG_H + 2.0, LOG_H - 8.0, y);
+                write_halftone_fast(cells, &self.lut, &self.pow_lut, k, r, x, cr, cg, cbl, floor, fade, false);
+            }
+        }
+
+        for &(k, freq, phase, falloff) in &self.stars {
+            let r = k / W;
+            let x = k - r * W;
+            let px = (x as f32 + 0.5) * INV_S;
+            let c = if r < CH {
+                let sx = px + drift;
+                let ix_f = sx.floor();
+                let fx = sx - ix_f;
+                let ix = (ix_f as i32).rem_euclid(CW as i32) as usize;
+                let i0 = r * CW + ix;
+                let i1 = r * CW + if ix + 1 < CW { ix + 1 } else { 0 };
+                self.cloud[i0] + (self.cloud[i1] - self.cloud[i0]) * fx
+            } else {
+                0.0
+            };
+            if c < 0.1 {
+                let y = (r as f32 + 0.5) * INV_S;
+                let u = px - f_pos;
+                if y >= ROOF_F && y < 49.0 && u >= 0.0 && u < LEN && px < MOUTH {
+                    continue;
                 }
-                write_halftone(cells, &mut self.lut, k, r, x, cr, cg, cbl, floor, fade, false);
+                let tw = 0.6 + 0.4 * fast_sin(t * freq + phase);
+                let s = (0.45 + 0.5 * tw) * falloff;
+                let cr = self.br[k].max(s * 0.9);
+                let cg = self.bg[k].max(s * 0.93);
+                let cbl = self.bb[k].max(s);
+                write_halftone_fast(cells, &self.lut, &self.pow_lut, k, r, x, cr, cg, cbl, self.flo[k], 1.0, false);
             }
         }
     }

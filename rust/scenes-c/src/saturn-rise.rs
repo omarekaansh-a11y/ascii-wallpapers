@@ -1,6 +1,6 @@
 use crate::common::{
-    clamp01, fbm, fbm_wrap, hash, mix, noise, smooth, PaletteLut, BAYER, COVER, H, INV_S, N, PI,
-    SCALE, TAU, W,
+    clamp01, fast_exp, fast_sin, fast_sin_cos, fbm, fbm_wrap, hash, mix, noise, smooth,
+    PaletteLut, PowLut, BAYER, H, INV_COVER, INV_S, N, PI, SCALE, TAU, W,
 };
 
 const HZ: usize = 105;
@@ -118,7 +118,8 @@ fn plates(x: f32, z: f32) -> f32 {
 #[inline(always)]
 fn dot_cell(
     cells: &mut [u8],
-    lut: &mut PaletteLut,
+    lut: &PaletteLut,
+    pow_lut: &PowLut,
     k: usize,
     cr: f32,
     cg: f32,
@@ -126,25 +127,29 @@ fn dot_cell(
     floor: f32,
     cap: f32,
 ) {
-    let x = k % W;
     let r = k / W;
+    let x = k - r * W;
     let peak = cr.max(cg).max(cb).max(1e-4);
-    let level = clamp01(floor + (1.0 - floor) * peak.powf(0.85) * 0.95);
+    let level = clamp01(floor + (1.0 - floor) * pow_lut.get(peak));
     let step = (level * 3.0 + BAYER[(r & 3) * 4 + (x & 3)]).round().clamp(0.0, 3.0) as usize;
     let off = k * 4;
     if step == 0 {
-        cells[off] = 255;
-        cells[off + 1] = 0;
-        cells[off + 2] = 0;
-        cells[off + 3] = 0;
+        unsafe {
+            *cells.get_unchecked_mut(off) = 255;
+            *cells.get_unchecked_mut(off + 1) = 0;
+            *cells.get_unchecked_mut(off + 2) = 0;
+            *cells.get_unchecked_mut(off + 3) = 0;
+        }
     } else {
-        let want = ((level + 0.06) / COVER[step]).min(1.0);
+        let want = ((level + 0.06) * INV_COVER[step]).min(1.0);
         let s = cap.min(0.3 + 0.7 * want) / peak;
-        let rgb = lut.nearest_rgb(clamp01(cr * s), clamp01(cg * s), clamp01(cb * s));
-        cells[off] = (step - 1) as u8;
-        cells[off + 1] = rgb[0];
-        cells[off + 2] = rgb[1];
-        cells[off + 3] = rgb[2];
+        let rgb = lut.nearest_rgb(cr * s, cg * s, cb * s);
+        unsafe {
+            *cells.get_unchecked_mut(off) = (step - 1) as u8;
+            *cells.get_unchecked_mut(off + 1) = rgb[0];
+            *cells.get_unchecked_mut(off + 2) = rgb[1];
+            *cells.get_unchecked_mut(off + 3) = rgb[2];
+        }
     }
 }
 
@@ -159,6 +164,7 @@ struct Grain {
 
 pub struct SaturnRise {
     lut: PaletteLut,
+    pow_lut: PowLut,
     e1: [f32; 3],
     e2: [f32; 3],
     ls: [f32; 3],
@@ -199,7 +205,8 @@ pub struct SaturnRise {
 
 impl SaturnRise {
     pub fn new() -> Self {
-        let mut lut = PaletteLut::new(&PALETTE);
+        let lut = PaletteLut::new(&PALETTE);
+        let pow_lut = PowLut::new(0.85, 0.95);
         let nr = [-ROLL.sin() * INC.cos(), ROLL.cos() * INC.cos(), INC.sin()];
         let e1 = norm3([nr[1], -nr[0], 0.0]);
         let e2 = [-nr[2] * e1[1], nr[2] * e1[0], nr[0] * e1[1] - nr[1] * e1[0]];
@@ -384,7 +391,7 @@ impl SaturnRise {
 
         let mut static_cells = vec![0u8; N * 4];
         for k in 0..N {
-            dot_cell(&mut static_cells, &mut lut, k, sr[k], sg[k], sb[k], sf[k], scap[k]);
+            dot_cell(&mut static_cells, &lut, &pow_lut, k, sr[k], sg[k], sb[k], sf[k], scap[k]);
         }
 
         let mut tr = vec![0.0f32; TW * TH];
@@ -619,6 +626,7 @@ impl SaturnRise {
 
         Self {
             lut,
+            pow_lut,
             e1,
             e2,
             ls,
@@ -684,8 +692,9 @@ impl SaturnRise {
         }
 
         let ang = 1.9 + (t / MOON_T) * TAU;
-        let ca = ang.cos() * MOON_R;
-        let sa = ang.sin() * MOON_R;
+        let (sa_raw, ca_raw) = fast_sin_cos(ang);
+        let ca = ca_raw * MOON_R;
+        let sa = sa_raw * MOON_R;
         let mx = ca * self.e1[0] + sa * self.e2[0];
         let my = ca * self.e1[1] + sa * self.e2[1];
         let mz = ca * self.e1[2] + sa * self.e2[2];
@@ -726,8 +735,8 @@ impl SaturnRise {
                 let sp_raw = (self.rth[k] - 0.4 - t * 0.016) / TAU;
                 let sp = (sp_raw - (sp_raw * 2.0).round() / 2.0).abs();
                 let rr = R0 + ((R1 - R0) * b as f32) / RB as f32;
-                let spd = sp / 0.012;
-                s *= 1.0 - 0.3 * (-spd * spd).exp() * smooth(1.6, 1.7, rr) * smooth(1.92, 1.82, rr);
+                let spd = sp * (1.0 / 0.012);
+                s *= 1.0 - 0.3 * fast_exp(-spd * spd) * smooth(1.6, 1.7, rr) * smooth(1.92, 1.82, rr);
                 let a = self.ra[k];
                 fr[k] = fr[k] * (1.0 - a) + self.rcr[k] * s;
                 fg[k] = fg[k] * (1.0 - a) + self.rcg[k] * s;
@@ -783,7 +792,7 @@ impl SaturnRise {
         }
 
         for (p, &(bx, by, ph, sp, pb)) in PLUMES.iter().enumerate() {
-            let fs = pb * (0.55 + 1.3 * (-(bx - SUN_X).abs() / 25.0).exp());
+            let fs = pb * (0.55 + 1.3 * fast_exp(-(bx - SUN_X).abs() / 25.0));
             let r0 = ((by as f32 - ph as f32 - 8.0) * SCALE).floor().max(0.0) as usize;
             let r1 = ((by as f32 * SCALE).ceil() as usize).min(H);
             for r in r0..r1 {
@@ -796,19 +805,21 @@ impl SaturnRise {
                 let hw = (w * 2.2).ceil();
                 let x0 = ((bx - hw) * SCALE).floor().max(0.0) as usize;
                 let x1 = (((bx + hw) * SCALE).ceil() as usize).min(W - 1);
+                let row_env = (3.0 / (w + 2.0))
+                    * smooth(ph as f32 * 1.2, ph as f32 * 0.25, h)
+                    * smooth(0.0, 5.0, h)
+                    * fs
+                    * 0.55;
+                let inv_w = 1.0 / w;
+                let ry_n = (h - t * 1.3) * 0.11;
+                let p9 = p as f32 * 9.0;
                 for x in x0..=x1 {
                     let k = r * W + x;
                     let dx = (x as f32 + 0.5) * INV_S - bx;
-                    let dxw = dx / w;
-                    let fan = (-dxw * dxw).exp();
-                    let rise = noise(dx * 0.22 + p as f32 * 9.0, (h - t * 1.3) * 0.11);
-                    let mut d = fan
-                        * (3.0 / (w + 2.0))
-                        * smooth(ph as f32 * 1.2, ph as f32 * 0.25, h)
-                        * (0.5 + 0.8 * rise)
-                        * smooth(0.0, 5.0, h)
-                        * fs
-                        * 0.55;
+                    let dxw = dx * inv_w;
+                    let fan = fast_exp(-dxw * dxw);
+                    let rise = noise(dx * 0.22 + p9, ry_n);
+                    let mut d = fan * row_env * (0.5 + 0.8 * rise);
                     d = (d - 0.03).max(0.0);
                     self.fr[k] += d * 0.72;
                     self.fg[k] += d * 0.86;
@@ -835,7 +846,7 @@ impl SaturnRise {
                 if self.live[k] == 0 {
                     continue;
                 }
-                let v = (1.0 - age / gr.life) * (0.55 + 0.45 * (t * 3.0 + gr.tw).sin()) * fs * 0.7;
+                let v = (1.0 - age / gr.life) * (0.55 + 0.45 * fast_sin(t * 3.0 + gr.tw)) * fs * 0.7;
                 self.fr[k] += v * 0.85;
                 self.fg[k] += v * 0.93;
                 self.fb[k] += v;
@@ -843,24 +854,30 @@ impl SaturnRise {
             }
         }
 
-        let breathe = 1.0 + 0.12 * (t * 0.9).sin();
+        let breathe = 1.0 + 0.12 * fast_sin(t * 0.9);
+        let inv_8b = 1.0 / (8.0 * breathe);
+        let inv_4b = 1.0 / (4.0 * breathe);
         let sr0 = ((SUN_Y - 14.0) * SCALE).floor().max(0.0) as usize;
         let sr1 = (((SUN_Y + 14.0) * SCALE).ceil() as usize).min(H - 1);
         let sx0 = ((SUN_X - 26.0) * SCALE).floor().max(0.0) as usize;
         let sx1 = (((SUN_X + 26.0) * SCALE).ceil() as usize).min(W - 1);
         for r in sr0..=sr1 {
             let y = (r as f32 + 0.5) * INV_S;
+            let dy = y - SUN_Y;
+            let dy_exp1 = fast_exp(-dy * dy * 2.0);
+            let dy_exp2 = fast_exp(-dy.abs() * inv_4b) * 0.9;
             for x in sx0..=sx1 {
                 let k = r * W + x;
                 let dx = (x as f32 + 0.5) * INV_S - SUN_X;
-                let dy = y - SUN_Y;
                 let d = dx.hypot(dy);
-                let mut g = (-d / 2.0).exp() * 1.4 + (-d / 8.0).exp() * 0.2;
-                g += (-dy * dy * 2.0).exp() * (-dx.abs() / (8.0 * breathe)).exp() * 1.1;
-                g += (-dx * dx * 2.0).exp() * (-dy.abs() / (4.0 * breathe)).exp() * 0.9;
-                if d < 1.6 {
-                    g = 3.0;
-                }
+                let mut g = if d < 1.6 {
+                    3.0
+                } else {
+                    fast_exp(-d * 0.5) * 1.4
+                        + fast_exp(-d * 0.125) * 0.2
+                        + dy_exp1 * fast_exp(-dx.abs() * inv_8b) * 1.1
+                        + fast_exp(-dx * dx * 2.0) * dy_exp2
+                };
                 if self.solid[k] != 0 {
                     g *= 0.4;
                 }
@@ -874,7 +891,7 @@ impl SaturnRise {
         }
 
         for &(bx, br, s, p) in &BRIGHT {
-            let v = s * (0.8 + 0.2 * ((t / p) * TAU + hash(bx as i32, br as i32) * 6.28).sin());
+            let v = s * (0.8 + 0.2 * fast_sin((t / p) * TAU + hash(bx as i32, br as i32) * 6.28));
             let x = (bx as f32 * SCALE + 0.5).floor() as usize;
             let r = (br as f32 * SCALE + 0.5).floor() as usize;
             let k = r * W + x;
@@ -892,7 +909,7 @@ impl SaturnRise {
         }
 
         for &k in &self.live_cells {
-            dot_cell(&mut cells[..N * 4], &mut self.lut, k, self.fr[k], self.fg[k], self.fb[k], self.ff[k], self.fc[k]);
+            dot_cell(&mut cells[..N * 4], &self.lut, &self.pow_lut, k, self.fr[k], self.fg[k], self.fb[k], self.ff[k], self.fc[k]);
         }
     }
 }

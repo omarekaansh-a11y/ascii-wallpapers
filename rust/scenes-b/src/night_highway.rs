@@ -1,6 +1,6 @@
 use crate::common::{
-    clamp01, fbm_py, hash, mix, smooth, write_halftone_cell, PaletteLut, BAYER, H, INV_S, N, SCALE,
-    W,
+    clamp01, fast_exp, fast_pow085, fast_sin, fbm_py, hash, mix, smooth,
+    write_halftone_cell_peak, PaletteLut, BAYER, H, INV_S, N, SCALE, W,
 };
 
 const HY: f32 = 50.0;
@@ -104,6 +104,10 @@ pub struct NightHighway {
     fg: Vec<f32>,
     fb: Vec<f32>,
     ff: Vec<f32>,
+    sky_cells: Vec<u8>,
+    dirty: Vec<usize>,
+    dirty_stamp: Vec<u32>,
+    frame_id: u32,
     things: Vec<Thing>,
 }
 
@@ -218,6 +222,30 @@ impl NightHighway {
             g_ez[r] = F / (d - 0.5 * INV_S).max(0.05) - F / (d + 0.5 * INV_S);
         }
 
+        let mut sky_cells = vec![0u8; HY_R * W * 4];
+        let mut fr = vec![0.0f32; N];
+        let mut fg = vec![0.0f32; N];
+        let mut fb = vec![0.0f32; N];
+        let mut ff = vec![0.0f32; N];
+        for r in 0..HY_R {
+            let bayer_row = (r & 3) * 4;
+            for x in 0..W {
+                let k = r * W + x;
+                let cr = sr[k];
+                let cg = sg[k];
+                let cb = sb[k];
+                let floor = sfloor[k];
+                fr[k] = cr;
+                fg[k] = cg;
+                fb[k] = cb;
+                ff[k] = floor;
+                let peak = cr.max(cg).max(cb).max(1e-4);
+                let level = clamp01(floor + (1.0 - floor) * fast_pow085(peak) * 0.95);
+                let dither = BAYER[bayer_row + (x & 3)];
+                write_halftone_cell_peak(&mut sky_cells, k, cr, cg, cb, peak, level, dither, &lut);
+            }
+        }
+
         Self {
             lut,
             warm,
@@ -229,11 +257,23 @@ impl NightHighway {
             g_z,
             g_d,
             g_ez,
-            fr: vec![0.0; N],
-            fg: vec![0.0; N],
-            fb: vec![0.0; N],
-            ff: vec![0.0; N],
+            fr,
+            fg,
+            fb,
+            ff,
+            sky_cells,
+            dirty: Vec::with_capacity(4096),
+            dirty_stamp: vec![0u32; N],
+            frame_id: 1,
             things: Vec::with_capacity(64),
+        }
+    }
+
+    #[inline(always)]
+    fn mark_dirty(&mut self, k: usize) {
+        if self.dirty_stamp[k] != self.frame_id {
+            self.dirty_stamp[k] = self.frame_id;
+            self.dirty.push(k);
         }
     }
 
@@ -250,6 +290,7 @@ impl NightHighway {
             for col in c0..=c1 {
                 let k2 = (row as usize) * W + (col as usize);
                 let q = a * cy * overlap(col as f32 * INV_S, (col as f32 + 1.0) * INV_S, x0, x1) * SCALE;
+                self.mark_dirty(k2);
                 self.fr[k2] += (r - self.fr[k2]) * q;
                 self.fg[k2] += (g - self.fg[k2]) * q;
                 self.fb[k2] += (b - self.fb[k2]) * q;
@@ -288,17 +329,21 @@ impl NightHighway {
         if c0 > c1 || r0 > r1 {
             return;
         }
+        let inv_rad = -1.0 / rad;
+        let inv_streak = if streak > 0.0 { -1.0 / streak } else { 0.0 };
         for row in r0..=r1 {
             let dy = (row as f32 + 0.5) * INV_S - cy;
+            let dy_exp = if streak > 0.0 { fast_exp(-dy.abs() / 0.7) * 0.35 } else { 0.0 };
             for col in c0..=c1 {
                 let dx = (col as f32 + 0.5) * INV_S - cx;
                 let dd = (dx * dx + dy * dy).sqrt();
-                let mut e = smooth(core + 0.7, core - 0.3, dd) * 1.2 + (-dd / rad).exp() * 0.55;
+                let mut e = smooth(core + 0.7, core - 0.3, dd) * 1.2 + fast_exp(dd * inv_rad) * 0.55;
                 if streak > 0.0 {
-                    e += (-dy.abs() / 0.7).exp() * (-dx.abs() / streak).exp() * 0.35;
+                    e += dy_exp * fast_exp(dx.abs() * inv_streak);
                 }
                 e *= s;
                 let k2 = (row as usize) * W + (col as usize);
+                self.mark_dirty(k2);
                 self.fr[k2] += r * e;
                 self.fg[k2] += g * e;
                 self.fb[k2] += b * e;
@@ -307,9 +352,14 @@ impl NightHighway {
     }
 
     pub fn render(&mut self, t: f32, cells: &mut [u8]) {
+        self.frame_id = self.frame_id.wrapping_add(1);
+        if self.frame_id == 0 {
+            self.dirty_stamp.fill(0);
+            self.frame_id = 1;
+        }
         let tt = t.rem_euclid(T);
         let cam = V * tt;
-        let ahead = 15.0 + 4.0 * ((tt / T) * std::f32::consts::TAU).sin();
+        let ahead = 15.0 + 4.0 * fast_sin((tt / T) * std::f32::consts::TAU);
         let mut cars: [f32; 3] = [0.0; 3];
         let mut n_cars = 0usize;
         for &t0 in &ONCOMING {
@@ -321,13 +371,13 @@ impl NightHighway {
         }
         let sign = FAR - V * (tt + 6.1).rem_euclid(T);
 
-        self.fr.copy_from_slice(&self.sr);
-        self.fg.copy_from_slice(&self.sg);
-        self.fb.copy_from_slice(&self.sb);
-        self.ff.copy_from_slice(&self.sfloor);
-        for &(k, rate, ph, str_s) in &self.stars {
-            let tw = 0.55 + 0.45 * ((tt / T) * std::f32::consts::TAU * rate * 3.0 + ph).sin();
+        cells[..HY_R * W * 4].copy_from_slice(&self.sky_cells);
+
+        for si in 0..self.stars.len() {
+            let (k, rate, ph, str_s) = self.stars[si];
+            let tw = 0.55 + 0.45 * fast_sin((tt / T) * std::f32::consts::TAU * rate * 3.0 + ph);
             let s = str_s * tw;
+            self.mark_dirty(k);
             self.fr[k] = self.fr[k].max(s * 0.9);
             self.fg[k] = self.fg[k].max(s * 0.93);
             self.fb[k] = self.fb[k].max(s);
@@ -339,44 +389,61 @@ impl NightHighway {
             let ez = self.g_ez[r];
             let cw = 1.0 / d;
             let cw_px = cw * INV_S;
+            let inv_cw_px = 1.0 / cw_px;
             let w0 = z - ez / 2.0 + cam - SHUT;
             let w1 = z + ez / 2.0 + cam;
             let dash = (span(w1, DASH, DASH_GAP) - span(w0, DASH, DASH_GAP)) / (w1 - w0);
             let beam_z = smooth(1.2, 3.5, z) / (1.0 + (z / 13.0).powi(2));
-            let sheen = (-d / 2.4).exp();
+            let sheen = fast_exp(-d / 2.4);
             let tex_amp = smooth(1.0, 9.0, d);
             let zw = (z + cam) * 0.125;
+            let zw_i = ((zw * 10.0) as i32) % 240;
+            let inv_w1 = 1.0 / (0.5 + 0.045 * z);
+            let inv_w2 = 1.0 / (1.6 + 0.12 * z);
+            let mut car_inv_w = [0.0f32; 3];
+            let mut car_amp = [0.0f32; 3];
+            let mut active_cars = 0usize;
+            for ci in 0..n_cars {
+                let cz = cars[ci];
+                if z < cz {
+                    let dz = cz - z;
+                    car_inv_w[active_cars] = 1.0 / (0.45 + 0.13 * dz);
+                    car_amp[active_cars] = smooth(0.0, 1.5, dz) / (1.0 + (dz / 9.0).powi(2)) * smooth(FAR, 70.0, cz);
+                    active_cars += 1;
+                }
+            }
+            let ahead_red_amp = if z < ahead {
+                let dz = ahead - z;
+                (1.0 / (0.06 + 0.012 * dz), fast_exp(-dz / 2.2) * 0.7)
+            } else {
+                (0.0, 0.0)
+            };
+            let row_off = r * W;
+            let bayer_row = (r & 3) * 4;
 
             for x in 0..W {
-                let k = r * W + x;
+                let k = row_off + x;
                 let cap_x = ((x as f32 + 0.5) * INV_S - VPX) * cw;
                 let wm = self.warm[x];
                 let road = cap_x > ROAD_L && cap_x < ROAD_R;
-                let mut beam = beam_z
-                    * ((-((cap_x / (0.5 + 0.045 * z)).powi(2))).exp()
-                        + 0.25 * (-((cap_x / (1.6 + 0.12 * z)).powi(2))).exp());
+                let b1 = cap_x * inv_w1;
+                let b2 = cap_x * inv_w2;
+                let mut beam = beam_z * (fast_exp(-b1 * b1) + 0.25 * fast_exp(-b2 * b2));
                 if z > ahead && cap_x.abs() < 0.55 {
                     beam *= 0.15;
                 }
                 let mut lr = 0.16 + beam;
                 let mut lg = 0.15 + 0.92 * beam;
                 let mut lb = 0.26 + 0.7 * beam;
-                for ci in 0..n_cars {
-                    let cz = cars[ci];
-                    if z >= cz {
-                        continue;
-                    }
-                    let dz = cz - z;
-                    let wash = (-(((cap_x - LANE_L) / (0.45 + 0.13 * dz)).powi(2))).exp()
-                        * smooth(0.0, 1.5, dz)
-                        / (1.0 + (dz / 9.0).powi(2))
-                        * smooth(FAR, 70.0, cz);
+                for ci in 0..active_cars {
+                    let wd = (cap_x - LANE_L) * car_inv_w[ci];
+                    let wash = fast_exp(-wd * wd) * car_amp[ci];
                     lr += 0.75 * wash;
                     lg += 0.8 * wash;
                     lb += 0.95 * wash;
                 }
                 let (mut cr, mut cg, mut cb) = if road {
-                    let grit = 0.85 + 0.3 * hash(x as i32 * 7 + r as i32, ((zw * 10.0) as i32) % 240) * tex_amp;
+                    let grit = 0.85 + 0.3 * hash(x as i32 * 7 + r as i32, zw_i) * tex_amp;
                     let a = 0.16 * grit;
                     (
                         a * lr + sheen * (0.5 * wm + 0.12),
@@ -386,7 +453,7 @@ impl NightHighway {
                 } else {
                     let tex = smooth(0.4, 0.72, fbm_py(cap_x * 5.0, zw, 2, 24.0));
                     let a = 0.012 + 0.22 * tex * tex * (0.3 + 0.7 * tex_amp);
-                    let l = (lr + lg + lb) / 3.0;
+                    let l = (lr + lg + lb) * (1.0 / 3.0);
                     (
                         a * (l * 1.05 + 0.3 * beam) + sheen * 0.3 * wm,
                         a * (l * 0.72 + 0.2 * beam) + sheen * 0.13 * wm,
@@ -394,10 +461,10 @@ impl NightHighway {
                     )
                 };
 
-                let lo = cap_x - cw_px / 2.0;
-                let hi = cap_x + cw_px / 2.0;
-                let yel = (overlap(lo, hi, CENTRE - 0.05, CENTRE + 0.05) / cw_px) * dash;
-                let wht = (overlap(lo, hi, ROAD_R - 0.04, ROAD_R + 0.04) + overlap(lo, hi, ROAD_L - 0.04, ROAD_L + 0.04)) / cw_px;
+                let lo = cap_x - cw_px * 0.5;
+                let hi = cap_x + cw_px * 0.5;
+                let yel = overlap(lo, hi, CENTRE - 0.05, CENTRE + 0.05) * inv_cw_px * dash;
+                let wht = (overlap(lo, hi, ROAD_R - 0.04, ROAD_R + 0.04) + overlap(lo, hi, ROAD_L - 0.04, ROAD_L + 0.04)) * inv_cw_px;
                 let back = 0.22 + 1.6 * (lr - 0.16) + 0.25 * sheen;
                 if yel > 0.0 {
                     cr = mix(cr, 1.0 * back, yel);
@@ -409,10 +476,10 @@ impl NightHighway {
                     cg = mix(cg, 0.86 * back, wht);
                     cb = mix(cb, 0.92 * back, wht);
                 }
-                if z < ahead {
-                    let dz = ahead - z;
-                    let s = 0.06 + 0.012 * dz;
-                    let red = ((-((cap_x - 0.36) / s).powi(2)).exp() + (-((cap_x + 0.36) / s).powi(2)).exp()) * (-dz / 2.2).exp() * 0.7;
+                if ahead_red_amp.1 > 0.0 {
+                    let r1 = (cap_x - 0.36) * ahead_red_amp.0;
+                    let r2 = (cap_x + 0.36) * ahead_red_amp.0;
+                    let red = (fast_exp(-r1 * r1) + fast_exp(-r2 * r2)) * ahead_red_amp.1;
                     cr += red;
                     cg += red * 0.12;
                     cb += red * 0.12;
@@ -420,7 +487,12 @@ impl NightHighway {
                 self.fr[k] = cr;
                 self.fg[k] = cg;
                 self.fb[k] = cb;
-                self.ff[k] = if road { 0.03 } else { 0.02 };
+                let floor = if road { 0.03 } else { 0.02 };
+                self.ff[k] = floor;
+                let peak = cr.max(cg).max(cb).max(1e-4);
+                let level = clamp01(floor + (1.0 - floor) * fast_pow085(peak) * 0.95);
+                let dither = BAYER[bayer_row + (x & 3)];
+                write_halftone_cell_peak(cells, k, cr, cg, cb, peak, level, dither, &self.lut);
             }
         }
 
@@ -440,6 +512,7 @@ impl NightHighway {
                 for r in r0..=r1 {
                     let a = clamp01(1.0 - ((r as f32 + 0.5) * INV_S - yw).abs() / thick) * 0.85;
                     let k = r * W + x;
+                    self.mark_dirty(k);
                     self.fr[k] = mix(self.fr[k], 0.03, a);
                     self.fg[k] = mix(self.fg[k], 0.025, a);
                     self.fb[k] = mix(self.fb[k], 0.05, a);
@@ -553,6 +626,7 @@ impl NightHighway {
                                 * overlap(r as f32 * INV_S, (r as f32 + 1.0) * INV_S, y0, y1)
                                 * SCALE
                                 * SCALE;
+                            self.mark_dirty(k);
                             self.fr[k] = mix(self.fr[k], cr, a);
                             self.fg[k] = mix(self.fg[k], cg, a);
                             self.fb[k] = mix(self.fb[k], cb, a);
@@ -594,18 +668,25 @@ impl NightHighway {
             }
         }
 
-        for r in 0..H {
-            for x in 0..W {
-                let k = r * W + x;
-                let cr = self.fr[k];
-                let cg = self.fg[k];
-                let cb = self.fb[k];
-                let floor = self.ff[k];
-                let peak = cr.max(cg).max(cb).max(1e-4);
-                let level = clamp01(floor + (1.0 - floor) * peak.powf(0.85) * 0.95);
-                let dither = BAYER[(r & 3) * 4 + (x & 3)];
-                write_halftone_cell(cells, k, r, x, cr, cg, cb, level, dither, &self.lut, &PALETTE);
+        for i in 0..self.dirty.len() {
+            let k = self.dirty[i];
+            let r = k / W;
+            let x = k - r * W;
+            let cr = self.fr[k];
+            let cg = self.fg[k];
+            let cb = self.fb[k];
+            let floor = self.ff[k];
+            let peak = cr.max(cg).max(cb).max(1e-4);
+            let level = clamp01(floor + (1.0 - floor) * fast_pow085(peak) * 0.95);
+            let dither = BAYER[(r & 3) * 4 + (x & 3)];
+            write_halftone_cell_peak(cells, k, cr, cg, cb, peak, level, dither, &self.lut);
+            if r < HY_R {
+                self.fr[k] = self.sr[k];
+                self.fg[k] = self.sg[k];
+                self.fb[k] = self.sb[k];
+                self.ff[k] = self.sfloor[k];
             }
         }
+        self.dirty.clear();
     }
 }

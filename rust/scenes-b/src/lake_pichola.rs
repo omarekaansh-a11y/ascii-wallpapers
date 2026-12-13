@@ -1,6 +1,6 @@
 use crate::common::{
-    clamp01, fbm_p, hash, mix, noise_p, smooth, write_halftone_cell, PaletteLut, BAYER, H, INV_S,
-    N, SCALE, W,
+    clamp01, fast_exp, fast_pow085, fast_sin, fbm_p, hash, mix, noise, smooth,
+    write_halftone_cell_peak, PaletteLut, BAYER, H, INV_S, N, SCALE, W,
 };
 
 const HORIZON: f32 = 62.0;
@@ -107,13 +107,14 @@ fn ramp(v: f32, i: usize) -> f32 {
 }
 
 #[inline]
+#[inline(always)]
 fn lamp_glow(h: f32, t: f32) -> f32 {
     let c = (t / 36.0 + h * 7.3).rem_euclid(1.0);
     let mut on = smooth(0.0, 0.035, c);
-    if c < 0.06 && (t * 31.0 + h * 90.0).sin() < 0.0 {
+    if c < 0.06 && fast_sin(t * 31.0 + h * 90.0) < 0.0 {
         on *= 0.3;
     }
-    on * (0.86 + 0.14 * (t * (3.0 + h * 5.0) + h * 60.0).sin())
+    on * (0.86 + 0.14 * fast_sin(t * (3.0 + h * 5.0) + h * 60.0))
 }
 
 #[inline]
@@ -133,6 +134,12 @@ pub struct LakePichola {
     sky_r: Vec<f32>,
     sky_g: Vec<f32>,
     sky_b: Vec<f32>,
+    sky_lr: Vec<f32>,
+    sky_lg: Vec<f32>,
+    sky_lb: Vec<f32>,
+    sky_dr: Vec<f32>,
+    sky_dg: Vec<f32>,
+    sky_db: Vec<f32>,
     mat: Vec<u8>,
     sr: Vec<f32>,
     sg: Vec<f32>,
@@ -144,7 +151,7 @@ pub struct LakePichola {
     fr: Vec<f32>,
     fg: Vec<f32>,
     fb: Vec<f32>,
-    birds: Vec<u8>,
+    bg_cells: Vec<u8>,
     boats: [BoatDef; 3],
 }
 
@@ -508,11 +515,66 @@ impl LakePichola {
             BoatDef { art: LARGE, y: 95, v: 3.2, x0: 60.0, h: 0.87, hull_row: find_hull(LARGE) },
         ];
 
+        let mut sky_lr = vec![0.0f32; W * HORIZON_R];
+        let mut sky_lg = vec![0.0f32; W * HORIZON_R];
+        let mut sky_lb = vec![0.0f32; W * HORIZON_R];
+        let mut sky_dr = vec![0.0f32; W * HORIZON_R];
+        let mut sky_dg = vec![0.0f32; W * HORIZON_R];
+        let mut sky_db = vec![0.0f32; W * HORIZON_R];
+        let mut bg_cells = vec![0u8; HORIZON_R * W * 4];
+        let mut fr = vec![0.0f32; N];
+        let mut fg = vec![0.0f32; N];
+        let mut fb = vec![0.0f32; N];
+
+        for r in 0..HORIZON_R {
+            let y = (r as f32 + 0.5) * INV_S;
+            let low = smooth(6.0, 42.0, y);
+            let dr = mix(0.24, 0.5, low);
+            let dg = mix(0.11, 0.22, low);
+            let db = mix(0.32, 0.38, low);
+            let bayer_row = (r & 3) * 4;
+            for x in 0..W {
+                let k = r * W + x;
+                let px = (x as f32 + 0.5) * INV_S;
+                let dx = px - SUN_X;
+                let dy = y - SUN_Y;
+                let near_sun = (-(dx * dx + dy * dy).sqrt() / 45.0).exp();
+                let warm = clamp01(0.25 + 0.5 * low + 0.8 * near_sun);
+                sky_lr[k] = mix(0.95, 1.0, warm);
+                sky_lg[k] = mix(0.34, 0.78, warm);
+                sky_lb[k] = mix(0.55, 0.42, warm);
+                sky_dr[k] = dr;
+                sky_dg[k] = dg;
+                sky_db[k] = db;
+
+                let m = mat[k];
+                if m != AIR && m != LAMP {
+                    let cr = sr[k];
+                    let cg = sg[k];
+                    let cb = sb[k];
+                    fr[k] = cr;
+                    fg[k] = cg;
+                    fb[k] = cb;
+                    let floor = if m == NEAR { 0.02 } else if m == FAR { 0.05 } else if m == BUILT { 0.04 } else { 0.12 };
+                    let peak = cr.max(cg).max(cb).max(1e-4);
+                    let level = clamp01(floor + (1.0 - floor) * fast_pow085(peak) * 0.95);
+                    let dither = BAYER[bayer_row + (x & 3)];
+                    write_halftone_cell_peak(&mut bg_cells, k, cr, cg, cb, peak, level, dither, &lut);
+                }
+            }
+        }
+
         Self {
             lut,
             sky_r,
             sky_g,
             sky_b,
+            sky_lr,
+            sky_lg,
+            sky_lb,
+            sky_dr,
+            sky_dg,
+            sky_db,
             mat,
             sr,
             sg,
@@ -521,24 +583,89 @@ impl LakePichola {
             lake,
             cover,
             lit,
-            fr: vec![0.0; N],
-            fg: vec![0.0; N],
-            fb: vec![0.0; N],
-            birds: vec![0u8; N],
+            fr,
+            fg,
+            fb,
+            bg_cells,
             boats,
         }
     }
 
     pub fn render(&mut self, t: f32, cells: &mut [u8]) {
         let drift = t * 0.6 * SCALE;
-        self.birds.fill(0);
-        let mark = |birds: &mut [u8], x: f32, y: f32| {
+        let drift_i = drift.floor() as usize;
+        let drift_f = drift - drift_i as f32;
+
+        cells[..HORIZON_R * W * 4].copy_from_slice(&self.bg_cells);
+
+        for r in 0..HORIZON_R {
+            let y = (r as f32 + 0.5) * INV_S;
+            let floor_air = 0.04 + 0.08 * smooth(0.0, 30.0, y);
+            let star_fade = smooth(16.0, 4.0, y);
+            let row_off = r * W;
+            let row_c = r * CW;
+            let bayer_row = (r & 3) * 4;
+            for x in 0..W {
+                let k = row_off + x;
+                let m = self.mat[k];
+                if m != AIR && m != LAMP {
+                    continue;
+                }
+                let (cr, cg, cb, floor) = if m == LAMP {
+                    let on = lamp_glow(self.phase[k], t);
+                    (mix(self.sr[k], 1.0, on), mix(self.sg[k], 0.8, on), mix(self.sb[k], 0.4, on), 0.12f32)
+                } else {
+                    let mut cr = self.sky_r[k];
+                    let mut cg = self.sky_g[k];
+                    let mut cb = self.sky_b[k];
+                    let ix = x + drift_i;
+                    let i0 = row_c + (ix % CW);
+                    let i1 = row_c + ((ix + 1) % CW);
+                    let c = self.cover[i0] + (self.cover[i1] - self.cover[i0]) * drift_f;
+                    if c < 0.05 && y < 16.0 && hash(x as i32, r as i32 * 3 + 5) > 0.992 {
+                        let s = (0.55 + 0.45 * fast_sin(t * (1.3 + hash(x as i32, r as i32) * 2.0) + hash(r as i32, x as i32) * 6.28)) * star_fade;
+                        cr = cr.max(s * 0.95);
+                        cg = cg.max(s * 0.9);
+                        cb = cb.max(s);
+                    }
+                    if c > 0.01 {
+                        let l = self.lit[i0] + (self.lit[i1] - self.lit[i0]) * drift_f;
+                        let a = (c * 0.95).min(1.0);
+                        cr = mix(cr, mix(self.sky_dr[k], self.sky_lr[k], l), a);
+                        cg = mix(cg, mix(self.sky_dg[k], self.sky_lg[k], l), a);
+                        cb = mix(cb, mix(self.sky_db[k], self.sky_lb[k], l), a);
+                    }
+                    (cr, cg, cb, floor_air)
+                };
+                self.fr[k] = cr;
+                self.fg[k] = cg;
+                self.fb[k] = cb;
+                let peak = cr.max(cg).max(cb).max(1e-4);
+                let level = clamp01(floor + (1.0 - floor) * fast_pow085(peak) * 0.95);
+                let dither = BAYER[bayer_row + (x & 3)];
+                write_halftone_cell_peak(cells, k, cr, cg, cb, peak, level, dither, &self.lut);
+            }
+        }
+
+        let mut mark_bird = |x: f32, y: f32| {
             let xi = (x * SCALE).round() as i32;
             let yi = (y * SCALE).round() as i32;
             if xi < 0 || xi >= W as i32 || yi < 0 || yi >= HORIZON_R as i32 {
                 return;
             }
-            birds[(yi as usize) * W + (xi as usize)] = 1;
+            let r = yi as usize;
+            let xu = xi as usize;
+            let k = r * W + xu;
+            if self.mat[k] != AIR {
+                return;
+            }
+            self.fr[k] = 0.1;
+            self.fg[k] = 0.04;
+            self.fb[k] = 0.1;
+            let floor = 0.04 + 0.08 * smooth(0.0, 30.0, (r as f32 + 0.5) * INV_S);
+            let level = clamp01(floor + (1.0 - floor) * fast_pow085(0.1) * 0.95);
+            let dither = BAYER[(r & 3) * 4 + (xu & 3)];
+            write_halftone_cell_peak(cells, k, 0.1, 0.04, 0.1, 0.1, level, dither, &self.lut);
         };
 
         let flock = (t * 2.6 + 130.0).rem_euclid(300.0) - 50.0;
@@ -546,26 +673,26 @@ impl LakePichola {
         const FY_OFF: [f32; 8] = [0.0, 2.0, 4.0, -3.0, 5.0, 7.0, -5.0, 3.0];
         for i in 0..8 {
             let bx = flock - FX_OFF[i];
-            let by = 30.0 + FY_OFF[i] + 1.2 * (t * 0.7 + i as f32).sin();
-            let f = (t * 6.5 + i as f32 * 1.9).sin();
+            let by = 30.0 + FY_OFF[i] + 1.2 * fast_sin(t * 0.7 + i as f32);
+            let f = fast_sin(t * 6.5 + i as f32 * 1.9);
             let lift = if f > 0.35 { -1.0 } else if f < -0.35 { 1.0 } else { 0.0 };
             let dy_mid = if lift > 0.0 { 1.0 } else { 0.0 };
-            mark(&mut self.birds, bx, by);
-            mark(&mut self.birds, bx - 1.0, by - 1.0 + dy_mid);
-            mark(&mut self.birds, bx + 1.0, by - 1.0 + dy_mid);
-            mark(&mut self.birds, bx - 2.0, by - 1.0 + lift);
-            mark(&mut self.birds, bx + 2.0, by - 1.0 + lift);
+            mark_bird(bx, by);
+            mark_bird(bx - 1.0, by - 1.0 + dy_mid);
+            mark_bird(bx + 1.0, by - 1.0 + dy_mid);
+            mark_bird(bx - 2.0, by - 1.0 + lift);
+            mark_bird(bx + 2.0, by - 1.0 + lift);
         }
         let pair = 230.0 - (t * 1.8).rem_euclid(300.0);
         for i in 0..2 {
             let bx = pair + i as f32 * 6.0;
-            let by = 18.0 + i as f32 * 2.0 + (t * 0.5 + i as f32).sin();
-            let lift = if (t * 5.0 + i as f32 * 2.0).sin() > 0.0 { -1.0 } else { 0.0 };
-            mark(&mut self.birds, bx, by);
-            mark(&mut self.birds, bx - 1.0, by - 1.0);
-            mark(&mut self.birds, bx + 1.0, by - 1.0);
-            mark(&mut self.birds, bx - 2.0, by - 1.0 + lift);
-            mark(&mut self.birds, bx + 2.0, by - 1.0 + lift);
+            let by = 18.0 + i as f32 * 2.0 + fast_sin(t * 0.5 + i as f32);
+            let lift = if fast_sin(t * 5.0 + i as f32 * 2.0) > 0.0 { -1.0 } else { 0.0 };
+            mark_bird(bx, by);
+            mark_bird(bx - 1.0, by - 1.0);
+            mark_bird(bx + 1.0, by - 1.0);
+            mark_bird(bx - 2.0, by - 1.0 + lift);
+            mark_bird(bx + 2.0, by - 1.0 + lift);
         }
 
         let span = 270.0f32;
@@ -579,106 +706,72 @@ impl LakePichola {
             btop_log[i] = b.y as f32 - bh + 1.0;
         }
 
-        for r in 0..H {
+        let t003 = t * 0.03;
+        let t025 = t * 0.25;
+        let t005 = t * 0.05;
+        let t050 = t * 0.5;
+
+        for r in HORIZON_R..H {
             let y = (r as f32 + 0.5) * INV_S;
+            let depth = (y - HORIZON) / (100.0 - HORIZON);
+            let inv_road_w = 1.0 / (2.5 + depth * 16.0);
+            let haze = fast_exp(-(y - HORIZON) / 2.0) * 0.12;
+            let fade_base = smooth(108.0, 84.0, y);
+            let dim_y = 0.8 - 0.2 * depth;
+            let sx_w = 1.5 + 5.0 * depth;
+            let oy_w = 1.0 + 3.0 * depth;
+            let y05 = y * 0.5 - t025;
+            let y13 = y * 1.3 - t050;
+            let row_off = r * W;
+            let bayer_row = (r & 3) * 4;
+
             for x in 0..W {
-                let k = r * W + x;
+                let k = row_off + x;
                 let px = (x as f32 + 0.5) * INV_S;
                 let m = self.mat[k];
-                let mut cr = 0.0f32;
-                let mut cg = 0.0f32;
-                let mut cb = 0.0f32;
-                let mut floor = 0.12f32;
-                let mut fade = 1.0f32;
+                let mut floor = 0.1f32;
+                let mut fade = fade_base;
 
-                if m == LAMP {
+                let (mut cr, mut cg, mut cb) = if m == LAMP {
                     let on = lamp_glow(self.phase[k], t);
-                    cr = mix(self.sr[k], 1.0, on);
-                    cg = mix(self.sg[k], 0.8, on);
-                    cb = mix(self.sb[k], 0.4, on);
+                    floor = 0.12;
+                    fade = 1.0;
+                    (mix(self.sr[k], 1.0, on), mix(self.sg[k], 0.8, on), mix(self.sb[k], 0.4, on))
                 } else if m != AIR {
-                    cr = self.sr[k];
-                    cg = self.sg[k];
-                    cb = self.sb[k];
-                    if m == NEAR { floor = 0.02; }
-                    if m == FAR { floor = 0.05; }
-                    if m == BUILT { floor = 0.04; }
-                } else if r < HORIZON_R {
-                    cr = self.sky_r[k];
-                    cg = self.sky_g[k];
-                    cb = self.sky_b[k];
-                    floor = 0.04 + 0.08 * smooth(0.0, 30.0, y);
-                    let sx = x as f32 + drift;
-                    let ix = sx.floor() as usize;
-                    let fx = sx - ix as f32;
-                    let i0 = r * CW + (ix % CW);
-                    let i1 = r * CW + ((ix + 1) % CW);
-                    let c = self.cover[i0] + (self.cover[i1] - self.cover[i0]) * fx;
-                    if c < 0.05 && y < 16.0 && hash(x as i32, r as i32 * 3 + 5) > 0.992 {
-                        let s = (0.55 + 0.45 * (t * (1.3 + hash(x as i32, r as i32) * 2.0) + hash(r as i32, x as i32) * 6.28).sin()) * smooth(16.0, 4.0, y);
-                        cr = cr.max(s * 0.95);
-                        cg = cg.max(s * 0.9);
-                        cb = cb.max(s);
-                    }
-                    if c > 0.01 {
-                        let l = self.lit[i0] + (self.lit[i1] - self.lit[i0]) * fx;
-                        let dx = px - SUN_X;
-                        let dy = y - SUN_Y;
-                        let near_sun = (-(dx * dx + dy * dy).sqrt() / 45.0).exp();
-                        let low = smooth(6.0, 42.0, y);
-                        let warm = clamp01(0.25 + 0.5 * low + 0.8 * near_sun);
-                        let lr = mix(0.95, 1.0, warm);
-                        let lg = mix(0.34, 0.78, warm);
-                        let lb = mix(0.55, 0.42, warm);
-                        let dr = mix(0.24, 0.5, low);
-                        let dg = mix(0.11, 0.22, low);
-                        let db = mix(0.32, 0.38, low);
-                        let a = (c * 0.95).min(1.0);
-                        cr = mix(cr, mix(dr, lr, l), a);
-                        cg = mix(cg, mix(dg, lg, l), a);
-                        cb = mix(cb, mix(db, lb, l), a);
-                    }
-                    if self.birds[k] != 0 {
-                        cr = 0.1;
-                        cg = 0.04;
-                        cb = 0.1;
-                    }
+                    floor = if m == NEAR { 0.02 } else if m == FAR { 0.05 } else if m == BUILT { 0.04 } else { 0.12 };
+                    fade = 1.0;
+                    (self.sr[k], self.sg[k], self.sb[k])
                 } else {
-                    let depth = (y - HORIZON) / (100.0 - HORIZON);
-                    let w1 = noise_p(px * 0.03 + t * 0.03, y * 0.5 - t * 0.25, 0);
-                    let w2 = noise_p(px * 0.08 - t * 0.05, y * 1.3 - t * 0.5, 0);
-                    let sx = ((px + (w1 - 0.5) * (1.5 + 5.0 * depth)) * SCALE - 0.5).round().clamp(0.0, (W - 1) as f32) as usize;
-                    let oy = (w2 - 0.5) * (1.0 + 3.0 * depth);
-                    let mut src: Option<usize> = None;
+                    let w1 = noise(px * 0.03 + t003, y05);
+                    let w2 = noise(px * 0.08 - t005, y13);
+                    let sx = ((px + (w1 - 0.5) * sx_w) * SCALE - 0.5).round().clamp(0.0, (W - 1) as f32) as usize;
+                    let oy = (w2 - 0.5) * oy_w;
+                    let mut src_idx = usize::MAX;
                     if r >= LP_Y_R {
                         let ry = ((2.0 * LP_Y - y + oy) * SCALE - 0.5).round() as i32;
-                        if ry >= (48.0 * SCALE) as i32 && ry < LP_Y_R as i32 && self.lake[(ry as usize) * W + sx] != 0 {
-                            src = Some((ry as usize) * W + sx);
+                        if ry >= (48.0 * SCALE) as i32 && ry < LP_Y_R as i32 {
+                            let idx = (ry as usize) * W + sx;
+                            if self.lake[idx] != 0 {
+                                src_idx = idx;
+                            }
                         }
                     }
-                    let src_idx = src.unwrap_or_else(|| {
+                    if src_idx == usize::MAX {
                         let ry = ((2.0 * HORIZON - y + oy) * SCALE - 0.5).round().clamp(0.0, (HORIZON_R - 1) as f32) as usize;
-                        ry * W + sx
-                    });
+                        src_idx = ry * W + sx;
+                    }
                     let band = 0.4 + 0.6 * smooth(0.32, 0.68, w2);
-                    let dim = (0.8 - 0.2 * depth) * (1.0 - 0.22 * smooth(110.0, 200.0, px));
-                    cr = self.fr[src_idx] * band * dim + 0.03;
-                    cg = self.fg[src_idx] * band * dim * 0.96 + 0.02;
-                    cb = self.fb[src_idx] * band * dim * 1.05 + 0.06;
+                    let dim = dim_y * (1.0 - 0.22 * smooth(110.0, 200.0, px));
+                    let mut cr = self.fr[src_idx] * band * dim + 0.03;
+                    let mut cg = self.fg[src_idx] * band * dim * 0.96 + 0.02;
+                    let mut cb = self.fb[src_idx] * band * dim * 1.05 + 0.06;
 
-                    let rd = (px - SUN_X) / (2.5 + depth * 16.0);
-                    let road = (-rd * rd).exp();
+                    let rd = (px - SUN_X) * inv_road_w;
+                    let road = fast_exp(-rd * rd);
                     let glint = smooth(0.6, 0.85, w2) * road;
-                    cr += 0.8 * glint;
-                    cg += 0.6 * glint;
-                    cb += 0.3 * glint;
-
-                    let haze = (-(y - HORIZON) / 2.0).exp() * 0.12;
-                    cr += haze;
-                    cg += haze * 0.6;
-                    cb += haze * 0.5;
-                    floor = 0.1;
-                    fade = smooth(108.0, 84.0, y);
+                    cr += 0.8 * glint + haze;
+                    cg += 0.6 * glint + haze * 0.6;
+                    cb += 0.3 * glint + haze * 0.5;
 
                     for i in 0..3 {
                         let b = &self.boats[i];
@@ -688,9 +781,11 @@ impl LakePichola {
                         if a > -1.0 && a < 70.0 {
                             let s = bw / 22.0;
                             let dy = (y - (b.y as f32 + 0.5) - 0.2).abs();
-                            let arm = (-((dy - (a + 1.0) * 0.09 * s - 0.4) / (0.7 + 0.02 * a)).powi(2)).exp() * (-a / (30.0 * s)).exp();
-                            let churn = (-(dy / (0.8 * s + 0.4)).powi(2)).exp() * (-a / (12.0 * s)).exp();
-                            let lap = 0.5 + 0.5 * smooth(0.3, 0.7, noise_p(px * 0.6 + b.v * t * 0.6, y * 1.7, 0));
+                            let arm_d = (dy - (a + 1.0) * 0.09 * s - 0.4) / (0.7 + 0.02 * a);
+                            let arm = fast_exp(-arm_d * arm_d) * fast_exp(-a / (30.0 * s));
+                            let ch_d = dy / (0.8 * s + 0.4);
+                            let churn = fast_exp(-ch_d * ch_d) * fast_exp(-a / (12.0 * s));
+                            let lap = 0.5 + 0.5 * smooth(0.3, 0.7, noise(px * 0.6 + b.v * t * 0.6, y * 1.7));
                             let wk = (arm * 1.3 + churn * 1.1).min(1.0) * lap;
                             cr = mix(cr, 1.0, wk * 0.8);
                             cg = mix(cg, 0.86, wk * 0.8);
@@ -703,60 +798,59 @@ impl LakePichola {
                             cb *= q;
                         }
                     }
-                }
+                    (cr, cg, cb)
+                };
 
-                if r >= HORIZON_R {
-                    for i in 0..3 {
-                        let b = &self.boats[i];
-                        let bx = bx_log[i];
-                        let bw = bw_log[i];
-                        let btop = btop_log[i];
-                        if y < btop || y >= b.y as f32 + 1.0 || px < bx || px >= bx + bw {
-                            continue;
-                        }
-                        let col_f = if b.v > 0.0 { px - bx } else { bw - (px - bx) };
-                        let col = (col_f.floor() as usize).min(b.art[0].len() - 1);
-                        let row = ((y - btop).floor() as usize).min(b.art.len() - 1);
-                        let ch = b.art[row].as_bytes()[col];
-                        if ch == b'.' {
-                            continue;
-                        }
-                        match ch {
-                            b'h' => {
-                                let s = 1.0 - 0.2 * (row as f32 - b.hull_row as f32);
-                                cr = 0.55 * s;
-                                cg = 0.26 * s;
-                                cb = 0.16 * s;
-                                floor = 0.04;
-                            }
-                            b'g' => { cr = 0.98; cg = 0.7; cb = 0.34; }
-                            b'p' => { cr = 0.8; cg = 0.55; cb = 0.32; }
-                            b's' => { cr = 0.2; cg = 0.08; cb = 0.12; floor = 0.02; }
-                            b'r' => { cr = 0.1; cg = 0.04; cb = 0.08; floor = 0.0; }
-                            b'c' => {
-                                if row == 0 {
-                                    cr = 1.0; cg = 0.88; cb = 0.72;
-                                } else {
-                                    cr = 0.88; cg = 0.22; cb = 0.24;
-                                }
-                            }
-                            b'o' => {
-                                let on = 0.85 + 0.15 * (t * 7.0 + b.h * 40.0).sin();
-                                cr = on; cg = 0.8 * on; cb = 0.42 * on;
-                            }
-                            _ => {}
-                        }
-                        fade = 1.0;
+                for i in 0..3 {
+                    let b = &self.boats[i];
+                    let bx = bx_log[i];
+                    let bw = bw_log[i];
+                    let btop = btop_log[i];
+                    if y < btop || y >= b.y as f32 + 1.0 || px < bx || px >= bx + bw {
+                        continue;
                     }
+                    let col_f = if b.v > 0.0 { px - bx } else { bw - (px - bx) };
+                    let col = (col_f.floor() as usize).min(b.art[0].len() - 1);
+                    let row = ((y - btop).floor() as usize).min(b.art.len() - 1);
+                    let ch = b.art[row].as_bytes()[col];
+                    if ch == b'.' {
+                        continue;
+                    }
+                    match ch {
+                        b'h' => {
+                            let s = 1.0 - 0.2 * (row as f32 - b.hull_row as f32);
+                            cr = 0.55 * s;
+                            cg = 0.26 * s;
+                            cb = 0.16 * s;
+                            floor = 0.04;
+                        }
+                        b'g' => { cr = 0.98; cg = 0.7; cb = 0.34; }
+                        b'p' => { cr = 0.8; cg = 0.55; cb = 0.32; }
+                        b's' => { cr = 0.2; cg = 0.08; cb = 0.12; floor = 0.02; }
+                        b'r' => { cr = 0.1; cg = 0.04; cb = 0.08; floor = 0.0; }
+                        b'c' => {
+                            if row == 0 {
+                                cr = 1.0; cg = 0.88; cb = 0.72;
+                            } else {
+                                cr = 0.88; cg = 0.22; cb = 0.24;
+                            }
+                        }
+                        b'o' => {
+                            let on = 0.85 + 0.15 * fast_sin(t * 7.0 + b.h * 40.0);
+                            cr = on; cg = 0.8 * on; cb = 0.42 * on;
+                        }
+                        _ => {}
+                    }
+                    fade = 1.0;
                 }
 
                 self.fr[k] = cr;
                 self.fg[k] = cg;
                 self.fb[k] = cb;
                 let peak = cr.max(cg).max(cb).max(1e-4);
-                let level = clamp01(floor + (1.0 - floor) * peak.powf(0.85) * 0.95) * fade;
-                let dither = BAYER[(r & 3) * 4 + (x & 3)];
-                write_halftone_cell(cells, k, r, x, cr, cg, cb, level, dither, &self.lut, &PALETTE);
+                let level = clamp01(floor + (1.0 - floor) * fast_pow085(peak) * 0.95) * fade;
+                let dither = BAYER[bayer_row + (x & 3)];
+                write_halftone_cell_peak(cells, k, cr, cg, cb, peak, level, dither, &self.lut);
             }
         }
     }

@@ -1,6 +1,6 @@
 use crate::common::{
-    clamp01, fbm, fbm_wrap, hash, mix, noise, smooth, PaletteLut, BAYER, COVER, H, INV_S, N, PI,
-    SCALE, TAU, W,
+    clamp01, fast_sin, fbm, fbm_wrap, hash, mix, noise, smooth, PaletteLut, PowLut, BAYER, H,
+    INV_COVER, INV_S, N, PI, SCALE, TAU, W,
 };
 
 const LOG_W: f32 = 200.0;
@@ -337,6 +337,7 @@ struct Cypress {
 
 pub struct TajDawn {
     lut: PaletteLut,
+    pow_lut: PowLut,
     mat: Vec<u8>,
     r_buf: Vec<f32>,
     g_buf: Vec<f32>,
@@ -356,6 +357,9 @@ pub struct TajDawn {
     dith: Vec<f32>,
     jit: Vec<f32>,
     tone: Vec<f32>,
+    static_cells: Vec<u8>,
+    stars: Vec<(usize, f32, f32, f32)>,
+    sun_disc: Vec<f32>,
 }
 
 impl TajDawn {
@@ -706,8 +710,59 @@ impl TajDawn {
             tone[i] = if v < 0.75 { v } else { 0.75 + 0.25 * (1.0 - (-(v - 0.75) * 4.0).exp()) };
         }
 
+        let lut = PaletteLut::new(&PALETTE);
+        let pow_lut = PowLut::new(1.1, 1.02);
+        let mut static_cells = vec![0u8; N * 4];
+        let mut stars = Vec::new();
+        let mut sun_disc = vec![0.0f32; N];
+        for r in 0..H {
+            let y = (r as f32 + 0.5) * INV_S;
+            for x in 0..W {
+                let px = (x as f32 + 0.5) * INV_S;
+                let k = r * W + x;
+                let m = mat[k];
+                if m == SKY {
+                    let dx = px - SUN_X;
+                    let dy = y - SUN_Y;
+                    let dd = dx * dx + dy * dy;
+                    if dd < 22.0 {
+                        sun_disc[k] = smooth(22.0, 9.0, dd);
+                    }
+                    if y < 24.0 && px > 96.0 && hash(x as i32, r as i32 * 3 + 11) > 0.988 {
+                        let freq = 1.2 + hash(x as i32, r as i32) * 2.0;
+                        let phase = hash(r as i32, x as i32) * 6.28;
+                        let falloff = 0.62 * smooth(24.0, 8.0, y) * smooth(96.0, 140.0, px);
+                        stars.push((k, freq, phase, falloff));
+                    }
+                } else if m != POOL && haze_w[k] == 0.0 {
+                    let cr = tone[((r_buf[k] * 256.0) as i32).clamp(0, 1024) as usize];
+                    let cg = tone[((g_buf[k] * 256.0) as i32).clamp(0, 1024) as usize];
+                    let cb = tone[((b_buf[k] * 256.0) as i32).clamp(0, 1024) as usize];
+                    let fl = floor_a[k];
+                    let peak = cr.max(cg).max(cb).max(1e-4);
+                    let level = clamp01(fl + (1.0 - fl) * pow_lut.get(peak));
+                    let step = (level * 3.0 + dith[k] + jit[k] * if level < 0.3 { 0.12 } else { 0.3 })
+                        .round()
+                        .clamp(0.0, 3.0) as usize;
+                    let off = k * 4;
+                    if step == 0 {
+                        static_cells[off] = 255;
+                    } else {
+                        let want = ((level + 0.06) * INV_COVER[step]).min(1.0);
+                        let s = (0.3 + 0.7 * want) / peak;
+                        let rgb = lut.nearest_rgb(cr * s, cg * s, cb * s);
+                        static_cells[off] = (step - 1) as u8;
+                        static_cells[off + 1] = rgb[0];
+                        static_cells[off + 2] = rgb[1];
+                        static_cells[off + 3] = rgb[2];
+                    }
+                }
+            }
+        }
+
         Self {
-            lut: PaletteLut::new(&PALETTE),
+            lut,
+            pow_lut,
             mat,
             r_buf,
             g_buf,
@@ -727,6 +782,9 @@ impl TajDawn {
             dith,
             jit,
             tone,
+            static_cells,
+            stars,
+            sun_disc,
         }
     }
 
@@ -734,24 +792,43 @@ impl TajDawn {
         let d1 = t * 1.1;
         let d2 = t * 2.3;
         let cd = t * 0.5;
-        let breathe = 0.035 * ((t / 6.0) * TAU).sin();
+        let breathe = 0.035 * fast_sin((t / 6.0) * TAU);
 
         let mut bx = [0.0f32; 3];
         let mut by = [0.0f32; 3];
         let mut bu = [false; 3];
         for (i, &(x0, y0, ph)) in self.birds.iter().enumerate() {
             bx[i] = (x0 + t * 3.2).rem_euclid(260.0) - 30.0;
-            by[i] = y0 + (t * 0.4 + ph).sin() * 1.3;
-            bu[i] = (t * 7.0 + ph).sin() > 0.0;
+            by[i] = y0 + fast_sin(t * 0.4 + ph) * 1.3;
+            bu[i] = fast_sin(t * 7.0 + ph) > 0.0;
         }
 
         for r in 0..H {
             let y = (r as f32 + 0.5) * INV_S;
             let hr = self.haze_row[r];
+            let pool_depth = (y - BASE_F) / (LOG_H - BASE_F);
+            let pool_fade = 0.8 + 0.2 * smooth(LOG_H + 2.0, LOG_H - 6.0, y);
+            let pool_y_wob = y * 1.9 - t * 2.4;
+            let pool_wob_amp = 0.2 + 0.7 * pool_depth;
+            let pool_base_sr = BASE_F - 0.5 - (y - BASE_F) * KR;
+            let pool_shimmer_y = y > BASE_F && y <= BASE_F + 4.0;
+            let pool_shimmer_amp = 0.5 - 0.08 * (y - BASE_F);
+            let is_base_row = r == BASE;
+            let r_lt_ch = r < CH;
+            let row_cw = r * CW;
+            let row_hwd = r * HWD;
+
             for x in 0..W {
-                let px = (x as f32 + 0.5) * INV_S;
                 let k = r * W + x;
                 let m = self.mat[k];
+                let hw = self.haze_w[k];
+                if m != SKY && m != POOL && hw == 0.0 {
+                    let off = k * 4;
+                    cells[off..off + 4].copy_from_slice(&self.static_cells[off..off + 4]);
+                    continue;
+                }
+
+                let px = (x as f32 + 0.5) * INV_S;
                 let mut cr;
                 let mut cg;
                 let mut cb;
@@ -759,15 +836,14 @@ impl TajDawn {
                 let mut fade = 1.0f32;
 
                 if m == POOL {
-                    let depth = (y - BASE_F) / (LOG_H - BASE_F);
-                    let wob = (y * 1.9 - t * 2.4 + (px * 0.11 + t * 0.7).sin() * 1.5).sin() * (0.2 + 0.7 * depth);
+                    let wob = fast_sin(pool_y_wob + fast_sin(px * 0.11 + t * 0.7) * 1.5) * pool_wob_amp;
                     let sx = (((px + wob) * SCALE).round() as i32).clamp(0, W as i32 - 1) as usize;
-                    let sr = (((BASE_F - 0.5 - (y - BASE_F) * KR - if (px * 0.3 + t * 1.3 + y).sin() > 0.6 { 1.0 } else { 0.0 }) * SCALE)
+                    let sr = (((pool_base_sr - if fast_sin(px * 0.3 + t * 1.3 + y) > 0.6 { 1.0 } else { 0.0 }) * SCALE)
                         .round() as i32)
                         .clamp(0, BASE as i32 - 1) as usize;
                     let j = sr * W + sx;
                     let src = if self.mat[j] == MARBLE { 1.0 } else { 0.85 };
-                    let dim = src - 0.1 * depth;
+                    let dim = src - 0.1 * pool_depth;
                     cr = self.rr_buf[j] * dim * 0.9;
                     cg = self.rg_buf[j] * dim * 0.94;
                     cb = self.rb_buf[j] * dim + 0.05;
@@ -776,19 +852,18 @@ impl TajDawn {
                     cr += glint;
                     cg += glint * 0.85;
                     cb += glint * 0.75;
-                    if y > BASE_F && y <= BASE_F + 4.0 {
-                        let gl = smooth(0.62, 0.85, noise(px * 0.55 - t * 0.9, y * 2.7 + t * 0.2))
-                            * (0.5 - 0.08 * (y - BASE_F));
+                    if pool_shimmer_y {
+                        let gl = smooth(0.62, 0.85, noise(px * 0.55 - t * 0.9, y * 2.7 + t * 0.2)) * pool_shimmer_amp;
                         cr += gl;
                         cg += gl * 0.85;
                         cb += gl * 0.6;
                     }
-                    if r == BASE {
+                    if is_base_row {
                         cr += 0.2;
                         cg += 0.16;
                         cb += 0.12;
                     }
-                    fade = 0.8 + 0.2 * smooth(LOG_H + 2.0, LOG_H - 6.0, y);
+                    fade = pool_fade;
                 } else {
                     cr = self.r_buf[k];
                     cg = self.g_buf[k];
@@ -798,13 +873,13 @@ impl TajDawn {
                         cr += ga;
                         cg += ga * 0.78;
                         cb += ga * 0.48;
-                        if r < CH {
+                        if r_lt_ch {
                             let sx = px + cd;
                             let ix_f = sx.floor();
                             let fx = sx - ix_f;
                             let ix = (ix_f as i32).rem_euclid(CW as i32) as usize;
-                            let i0 = r * CW + ix;
-                            let i1 = r * CW + ((ix + 1) % CW);
+                            let i0 = row_cw + ix;
+                            let i1 = row_cw + if ix + 1 < CW { ix + 1 } else { 0 };
                             let c = self.cloud[i0] + (self.cloud[i1] - self.cloud[i0]) * fx;
                             if c > 0.01 {
                                 let l = self.cloud_lit[i0] + (self.cloud_lit[i1] - self.cloud_lit[i0]) * fx;
@@ -823,65 +898,135 @@ impl TajDawn {
                                 cb = mix(cb, kb, a);
                             }
                         }
-                        if y < 24.0 && px > 96.0 && hash(x as i32, r as i32 * 3 + 11) > 0.988 {
-                            let tw = 0.7 + 0.3 * (t * (1.2 + hash(x as i32, r as i32) * 2.0) + hash(r as i32, x as i32) * 6.28).sin();
-                            let s = tw * 0.62 * smooth(24.0, 8.0, y) * smooth(96.0, 140.0, px);
-                            cr = cr.max(s * 0.85);
-                            cg = cg.max(s * 0.85);
-                            cb = cb.max(s);
-                        }
-                        let dx = px - SUN_X;
-                        let dy = y - SUN_Y;
-                        let dd = dx * dx + dy * dy;
-                        if dd < 22.0 {
-                            let a = smooth(22.0, 9.0, dd);
-                            cr = mix(cr, 1.05, a);
-                            cg = mix(cg, 0.98, a);
-                            cb = mix(cb, 0.86, a);
-                        }
-                        for i in 0..3 {
-                            let ox = (bx[i] * SCALE).round() as i32 - x as i32;
-                            let oy = (by[i] * SCALE).round() as i32 - r as i32;
-                            if ox < -2 || ox > 2 {
-                                continue;
-                            }
-                            let ax = ox.abs();
-                            let hit = if bu[i] {
-                                (ax == 0 && oy == 0) || (ax == 1 && oy == 1) || (ax == 2 && oy == 1)
-                            } else {
-                                (ax == 0 && oy == 0) || (ax == 1 && oy == 0) || (ax == 2 && oy == -1)
-                            };
-                            if hit {
-                                cr = 0.16;
-                                cg = 0.1;
-                                cb = 0.17;
-                                fl = 0.0;
-                            }
+                        let sd = self.sun_disc[k];
+                        if sd > 0.0 {
+                            cr = mix(cr, 1.05, sd);
+                            cg = mix(cg, 0.98, sd);
+                            cb = mix(cb, 0.86, sd);
                         }
                     }
                 }
 
-                let hw = self.haze_w[k];
                 if hw > 0.0 || m == POOL {
                     let a = (if m == POOL { 0.12 } else { hw }) * hr;
                     let sx1 = (px + d1).rem_euclid(HWD as f32) as usize;
                     let sx2 = (px + d2).rem_euclid(HWD as f32) as usize;
-                    let i1 = r * HWD + sx1;
-                    let i2 = r * HWD + sx2;
+                    let i1 = row_hwd + sx1;
+                    let i2 = row_hwd + sx2;
                     let hz = a * (0.35 + 0.75 * self.haze1[i1] + 0.45 * self.haze2[i2]);
                     cr = mix(cr, 0.9, hz);
                     cg = mix(cg, 0.64, hz);
                     cb = mix(cb, 0.62, hz);
                 }
 
-                cr = self.tone[((cr * 256.0) as i32).clamp(0, 1024) as usize];
-                cg = self.tone[((cg * 256.0) as i32).clamp(0, 1024) as usize];
-                cb = self.tone[((cb * 256.0) as i32).clamp(0, 1024) as usize];
-                let peak = cr.max(cg).max(cb).max(1e-4);
-                let level = clamp01(fl + (1.0 - fl) * peak.powf(1.1) * 1.02) * fade;
+                let cr_t = unsafe { *self.tone.get_unchecked(((cr * 256.0) as i32).clamp(0, 1024) as usize) };
+                let cg_t = unsafe { *self.tone.get_unchecked(((cg * 256.0) as i32).clamp(0, 1024) as usize) };
+                let cb_t = unsafe { *self.tone.get_unchecked(((cb * 256.0) as i32).clamp(0, 1024) as usize) };
+                let peak = cr_t.max(cg_t).max(cb_t).max(1e-4);
+                let level = clamp01(fl + (1.0 - fl) * self.pow_lut.get(peak)) * fade;
                 let step = (level * 3.0 + self.dith[k] + self.jit[k] * if level < 0.3 { 0.12 } else { 0.3 })
                     .round()
                     .clamp(0.0, 3.0) as usize;
+                let off = k * 4;
+                if step == 0 {
+                    unsafe {
+                        *cells.get_unchecked_mut(off) = 255;
+                        *cells.get_unchecked_mut(off + 1) = 0;
+                        *cells.get_unchecked_mut(off + 2) = 0;
+                        *cells.get_unchecked_mut(off + 3) = 0;
+                    }
+                } else {
+                    let want = ((level + 0.06) * INV_COVER[step]).min(1.0);
+                    let mut s = (0.3 + 0.7 * want) / peak;
+                    if m == SKY && s > 1.6 {
+                        s = 1.6;
+                    }
+                    let rgb = self.lut.nearest_rgb(cr_t * s, cg_t * s, cb_t * s);
+                    unsafe {
+                        *cells.get_unchecked_mut(off) = (step - 1) as u8;
+                        *cells.get_unchecked_mut(off + 1) = rgb[0];
+                        *cells.get_unchecked_mut(off + 2) = rgb[1];
+                        *cells.get_unchecked_mut(off + 3) = rgb[2];
+                    }
+                }
+            }
+        }
+
+        for &(k, freq, phase, falloff) in &self.stars {
+            let r = k / W;
+            let x = k - r * W;
+            let px = (x as f32 + 0.5) * INV_S;
+            if r < CH {
+                let sx = px + cd;
+                let ix_f = sx.floor();
+                let fx = sx - ix_f;
+                let ix = (ix_f as i32).rem_euclid(CW as i32) as usize;
+                let i0 = r * CW + ix;
+                let i1 = r * CW + if ix + 1 < CW { ix + 1 } else { 0 };
+                let c = self.cloud[i0] + (self.cloud[i1] - self.cloud[i0]) * fx;
+                if c > 0.01 {
+                    continue;
+                }
+            }
+            let tw = 0.7 + 0.3 * fast_sin(t * freq + phase);
+            let s = tw * falloff;
+            let ga = self.glow_a[k] * breathe;
+            let cr = (self.r_buf[k] + ga).max(s * 0.85);
+            let cg = (self.g_buf[k] + ga * 0.78).max(s * 0.85);
+            let cb = (self.b_buf[k] + ga * 0.48).max(s);
+            let cr_t = self.tone[((cr * 256.0) as i32).clamp(0, 1024) as usize];
+            let cg_t = self.tone[((cg * 256.0) as i32).clamp(0, 1024) as usize];
+            let cb_t = self.tone[((cb * 256.0) as i32).clamp(0, 1024) as usize];
+            let fl = self.floor_a[k];
+            let peak = cr_t.max(cg_t).max(cb_t).max(1e-4);
+            let level = clamp01(fl + (1.0 - fl) * self.pow_lut.get(peak));
+            let step = (level * 3.0 + self.dith[k] + self.jit[k] * if level < 0.3 { 0.12 } else { 0.3 })
+                .round()
+                .clamp(0.0, 3.0) as usize;
+            let off = k * 4;
+            if step == 0 {
+                cells[off] = 255;
+                cells[off + 1] = 0;
+                cells[off + 2] = 0;
+                cells[off + 3] = 0;
+            } else {
+                let want = ((level + 0.06) * INV_COVER[step]).min(1.0);
+                let mut sc = (0.3 + 0.7 * want) / peak;
+                if sc > 1.6 {
+                    sc = 1.6;
+                }
+                let rgb = self.lut.nearest_rgb(cr_t * sc, cg_t * sc, cb_t * sc);
+                cells[off] = (step - 1) as u8;
+                cells[off + 1] = rgb[0];
+                cells[off + 2] = rgb[1];
+                cells[off + 3] = rgb[2];
+            }
+        }
+
+        for i in 0..3 {
+            let cx = (bx[i] * SCALE).round() as i32;
+            let cy = (by[i] * SCALE).round() as i32;
+            let offsets: [(i32, i32); 5] = if bu[i] {
+                [(0, 0), (-1, -1), (1, -1), (-2, -1), (2, -1)]
+            } else {
+                [(0, 0), (-1, 0), (1, 0), (-2, 1), (2, 1)]
+            };
+            for &(ox, oy) in &offsets {
+                let x = cx + ox;
+                let r = cy + oy;
+                if x < 0 || x >= W as i32 || r < 0 || r >= H as i32 {
+                    continue;
+                }
+                let k = r as usize * W + x as usize;
+                if self.mat[k] != SKY {
+                    continue;
+                }
+                let cr = 0.16f32;
+                let cg = 0.1f32;
+                let cb = 0.17f32;
+                let peak = 0.17f32;
+                let level = clamp01(self.pow_lut.get(peak));
+                let step = (level * 3.0 + self.dith[k] + self.jit[k] * 0.12).round().clamp(0.0, 3.0) as usize;
                 let off = k * 4;
                 if step == 0 {
                     cells[off] = 255;
@@ -889,12 +1034,9 @@ impl TajDawn {
                     cells[off + 2] = 0;
                     cells[off + 3] = 0;
                 } else {
-                    let want = ((level + 0.06) / COVER[step]).min(1.0);
-                    let mut s = (0.3 + 0.7 * want) / peak;
-                    if m == SKY && s > 1.6 {
-                        s = 1.6;
-                    }
-                    let rgb = self.lut.nearest_rgb(clamp01(cr * s), clamp01(cg * s), clamp01(cb * s));
+                    let want = ((level + 0.06) * INV_COVER[step]).min(1.0);
+                    let sc = ((0.3 + 0.7 * want) / peak).min(1.6);
+                    let rgb = self.lut.nearest_rgb(cr * sc, cg * sc, cb * sc);
                     cells[off] = (step - 1) as u8;
                     cells[off + 1] = rgb[0];
                     cells[off + 2] = rgb[1];

@@ -1,4 +1,7 @@
-use crate::common::{clamp01, fbm, hash, mix, noise, smooth, PaletteLut, H, INV_S, N, SCALE, W};
+use crate::common::{
+    clamp01, fast_exp_neg, fast_pow085, fast_sin, fbm, hash, mix, noise, noise2, smooth,
+    PaletteLut, H, INV_S, N, SCALE, W,
+};
 
 const PALETTE: [[u8; 3]; 43] = [
     [0x0b, 0x13, 0x22], [0x10, 0x1b, 0x30], [0x16, 0x24, 0x3f], [0x1e, 0x30, 0x50], [0x2a, 0x3f, 0x63],
@@ -81,6 +84,22 @@ pub struct AuroraFjord {
     g_buf: Vec<f32>,
     b_buf: Vec<f32>,
     light_x: [f32; W],
+    base_a_static: [f32; W],
+    env_a_w: [f32; W],
+    env_b_w: [f32; W],
+    y_ag: [f32; WL],
+    y_smooth_8: [f32; WL],
+    sky_r: Vec<f32>,
+    sky_g: Vec<f32>,
+    sky_b: Vec<f32>,
+    star_freq: Vec<f32>,
+    star_phase: Vec<f32>,
+    star_amp: Vec<f32>,
+    static_cells: Vec<u8>,
+    is_static: Vec<u8>,
+    w_deep: [f32; H],
+    w_fade: [f32; H],
+    lamp_w_glint: Vec<f32>,
 }
 
 impl AuroraFjord {
@@ -352,8 +371,112 @@ impl AuroraFjord {
             gap[r] = if hash(r as i32, 404) < 0.3 { 1 } else { 0 };
         }
 
+        let lut = PaletteLut::new(&PALETTE);
+        let mut base_a_static = [0.0f32; W];
+        let mut env_a_w = [0.0f32; W];
+        let mut env_b_w = [0.0f32; W];
+        for x in 0..W {
+            let lx = (x as f32 + 0.5) * INV_S;
+            let u = lx / 200.0;
+            base_a_static[x] = 5.0
+                + 40.0 * ((u / 0.6).min(1.0) * core::f32::consts::FRAC_PI_2).sin().powf(1.5)
+                - 13.0 * smooth(0.6, 0.95, u);
+            env_a_w[x] = smooth(0.0, 0.2, u) * smooth(0.98, 0.72, u);
+            env_b_w[x] = smooth(0.45, 0.7, u) * smooth(1.05, 0.85, u);
+        }
+
+        let mut y_ag = [0.0f32; WL];
+        let mut y_smooth_8 = [0.0f32; WL];
+        for r in 0..WL {
+            let y = (r as f32 + 0.5) * INV_S;
+            y_ag[r] = (-(62.0 - y) / 10.0).exp();
+            y_smooth_8[r] = smooth(0.0, 8.0, y);
+        }
+
+        let mut w_deep = [1.0f32; H];
+        let mut w_fade = [1.0f32; H];
+        for r in WL..H {
+            let y = (r as f32 + 0.5) * INV_S;
+            let dw = y - 62.0;
+            w_deep[r] = mix(1.0, 0.45, dw / 38.0);
+            w_fade[r] = smooth(103.0, 88.0, y);
+        }
+
+        let mut sky_r = vec![0.0f32; WL * W];
+        let mut sky_g = vec![0.0f32; WL * W];
+        let mut sky_b = vec![0.0f32; WL * W];
+        let mut star_freq = vec![0.0f32; WL * W];
+        let mut star_phase = vec![0.0f32; WL * W];
+        let mut star_amp = vec![0.0f32; WL * W];
+        let mut r_buf = vec![0.0f32; WL * W];
+        let mut g_buf = vec![0.0f32; WL * W];
+        let mut b_buf = vec![0.0f32; WL * W];
+        let mut static_cells = vec![255u8; N * 4];
+        let mut is_static = vec![0u8; N];
+
+        for r in 0..WL {
+            let y = (r as f32 + 0.5) * INV_S;
+            let v = y / 62.0;
+            let v2 = v * v;
+            for x in 0..W {
+                let k = r * W + x;
+                let lx = (x as f32 + 0.5) * INV_S;
+                let hz = 0.85 + 0.3 * haze[k];
+                sky_r[k] = (0.025 + 0.03 * v2) * hz;
+                sky_g[k] = (0.04 + 0.07 * v2) * hz;
+                sky_b[k] = (0.1 + 0.11 * v2) * hz;
+                let st = star[k];
+                if st > 0.0 {
+                    star_freq[k] = 1.3 + 3.0 * hash(x as i32, r as i32);
+                    star_phase[k] = 6.28 * hash(r as i32, x as i32);
+                    star_amp[k] = st * smooth(60.0, 30.0, y);
+                }
+                let m = mat[k];
+                if m != AIR
+                    && rec[k] == 0.0
+                    && rim[k] == 0.0
+                    && m != PANE
+                    && !(m == DOOR && lx >= DOOR_X[1] as f32 && y > eave + 1.0)
+                    && lamp_land[k] == 0.0
+                {
+                    is_static[k] = 1;
+                    let cr = sr[k];
+                    let cg = sg[k];
+                    let cb = sb[k];
+                    r_buf[k] = cr;
+                    g_buf[k] = cg;
+                    b_buf[k] = cb;
+                    let floor = if m == NEAR { 0.05 } else if m == TREE { 0.04 } else { 0.06 };
+                    let peak = cr.max(cg).max(cb).max(1e-4);
+                    let level = clamp01(floor + (1.0 - floor) * fast_pow085(peak) * 0.95);
+                    lut.write_halftone(&mut static_cells, k, r, x, cr, cg, cb, level, peak);
+                }
+            }
+        }
+
+        let mut lamp_w_glint = vec![0.0f32; (H - WL) * W];
+        for r in WL..H {
+            let y = (r as f32 + 0.5) * INV_S;
+            let dw = y - 62.0;
+            if dw < 14.0 {
+                let edw = (-dw / 8.0).exp();
+                let lw = 1.0 + dw * 0.1;
+                for x in 0..W {
+                    let lx = (x as f32 + 0.5) * INV_S;
+                    if lx > 138.0 && lx < 166.0 {
+                        let mut sum = 0.0f32;
+                        for &(llx, s) in &LAMPS {
+                            let q = (lx - llx) / lw;
+                            sum += (-q * q).exp() * edw * s * 1.6;
+                        }
+                        lamp_w_glint[(r - WL) * W + x] = sum;
+                    }
+                }
+            }
+        }
+
         Self {
-            lut: PaletteLut::new(&PALETTE),
+            lut,
             mat,
             sr,
             sg,
@@ -372,28 +495,45 @@ impl AuroraFjord {
             env_b: [0.0; W],
             rays_a: vec![0.0; RAYS + 2],
             rays_b: vec![0.0; RAYS + 2],
-            r_buf: vec![0.0; WL * W],
-            g_buf: vec![0.0; WL * W],
-            b_buf: vec![0.0; WL * W],
+            r_buf,
+            g_buf,
+            b_buf,
             light_x: [0.0; W],
+            base_a_static,
+            env_a_w,
+            env_b_w,
+            y_ag,
+            y_smooth_8,
+            sky_r,
+            sky_g,
+            sky_b,
+            star_freq,
+            star_phase,
+            star_amp,
+            static_cells,
+            is_static,
+            w_deep,
+            w_fade,
+            lamp_w_glint,
         }
     }
 
     pub fn render(&mut self, t: f32, cells: &mut [u8]) {
+        cells.copy_from_slice(&self.static_cells);
+
         for x in 0..W {
             let lx = (x as f32 + 0.5) * INV_S;
-            let u = lx / 200.0;
-            self.base_a[x] = 5.0
-                + 40.0 * ((u / 0.6).min(1.0) * core::f32::consts::FRAC_PI_2).sin().powf(1.5)
-                - 13.0 * smooth(0.6, 0.95, u)
-                + 2.6 * (lx * 0.07 - t * 0.55).sin()
-                + 1.4 * (lx * 0.17 + t * 0.9 + 1.3).sin()
-                + 2.2 * (lx * 0.22 + t * 1.2).sin()
+            self.base_a[x] = self.base_a_static[x]
+                + 2.6 * fast_sin(lx * 0.07 - t * 0.55)
+                + 1.4 * fast_sin(lx * 0.17 + t * 0.9 + 1.3)
+                + 2.2 * fast_sin(lx * 0.22 + t * 1.2)
                 + 4.0 * (fbm(lx * 0.015 + t * 0.03, 4.2, 2) - 0.5);
             self.tall_a[x] = 11.0 + 8.0 * fbm(lx * 0.03 - t * 0.05, 1.7, 2);
-            self.env_a[x] = smooth(0.0, 0.2, u) * smooth(0.98, 0.72, u) * (0.4 + 0.8 * fbm(lx * 0.022 - t * 0.07, 8.8, 3));
-            self.base_b[x] = 14.0 + 4.0 * (lx * 0.035 + t * 0.3 + 2.0).sin() + 1.6 * (lx * 0.11 - t * 0.7).sin();
-            self.env_b[x] = smooth(0.45, 0.7, u) * smooth(1.05, 0.85, u) * (0.25 + 0.5 * fbm(lx * 0.03 + t * 0.05, 3.3, 2));
+            self.env_a[x] = self.env_a_w[x] * (0.4 + 0.8 * fbm(lx * 0.022 - t * 0.07, 8.8, 3));
+            self.base_b[x] = 14.0
+                + 4.0 * fast_sin(lx * 0.035 + t * 0.3 + 2.0)
+                + 1.6 * fast_sin(lx * 0.11 - t * 0.7);
+            self.env_b[x] = self.env_b_w[x] * (0.25 + 0.5 * fbm(lx * 0.03 + t * 0.05, 3.3, 2));
         }
         for i in 0..=(RAYS + 1) {
             let u = i as f32 / 4.0;
@@ -406,23 +546,26 @@ impl AuroraFjord {
                 let xx = (x as isize + d).clamp(0, (W - 1) as isize) as usize;
                 s += self.env_a[xx] + 0.4 * self.env_b[xx];
             }
-            self.light_x[x] = s / 9.0;
+            self.light_x[x] = s * (1.0 / 9.0);
         }
-        let flick = 0.92 + 0.05 * (t * 2.3).sin() + 0.03 * (t * 7.1).sin();
+        let flick = 0.92 + 0.05 * fast_sin(t * 2.3) + 0.03 * fast_sin(t * 7.1);
 
         for r in 0..WL {
             let y = (r as f32 + 0.5) * INV_S;
-            let v = y / 62.0;
+            let y_ag = self.y_ag[r];
+            let ys8 = self.y_smooth_8[r];
             for x in 0..W {
                 let k = r * W + x;
+                if self.is_static[k] != 0 {
+                    continue;
+                }
                 let lx = (x as f32 + 0.5) * INV_S;
                 let m = self.mat[k];
                 let (mut cr, mut cg, mut cb);
                 if m == AIR {
-                    let hz = 0.85 + 0.3 * self.haze[k];
-                    cr = (0.025 + 0.03 * v * v) * hz;
-                    cg = (0.04 + 0.07 * v * v) * hz;
-                    cb = (0.1 + 0.11 * v * v) * hz;
+                    cr = self.sky_r[k];
+                    cg = self.sky_g[k];
+                    cb = self.sky_b[k];
                     let mut a = 0.0f32;
                     let d = self.base_a[x] - y;
                     if d > -4.0 && d < 46.0 {
@@ -430,12 +573,18 @@ impl AuroraFjord {
                         let hc = self.tall_a[x];
                         let lean = ray_sample(&self.rays_a, lx + d * 0.22);
                         let prof = if d < 0.0 {
-                            (-d * d * 0.9).exp()
+                            fast_exp_neg(d * d * 0.9)
                         } else {
-                            (1.0 - (-(d + 0.4) * 1.1).exp()) * (-d / hc).exp()
+                            (1.0 - fast_exp_neg((d + 0.4) * 1.1)) * fast_exp_neg(d / hc)
                         };
-                        let band = if d < 0.0 { (-d * d).exp() } else { (-d / 3.0).exp() };
-                        a = (prof * lean + 0.3 * band * (0.55 + 0.45 * lean.min(1.4))) * self.env_a[x] * (1.15 + 0.35 * bend);
+                        let band = if d < 0.0 {
+                            fast_exp_neg(d * d)
+                        } else {
+                            fast_exp_neg(d * (1.0 / 3.0))
+                        };
+                        a = (prof * lean + 0.3 * band * (0.55 + 0.45 * lean.min(1.4)))
+                            * self.env_a[x]
+                            * (1.15 + 0.35 * bend);
                         let up = clamp01(d / (hc * 1.6));
                         let gk = 1.0 - smooth(0.0, 0.5, up);
                         let vk = smooth(0.4, 0.9, up);
@@ -443,7 +592,10 @@ impl AuroraFjord {
                         cr += a * (0.18 * gk + 0.06 * tk + 0.42 * vk);
                         cg += a * (1.0 * gk + 0.78 * tk + 0.16 * vk);
                         cb += a * (0.48 * gk + 0.7 * tk + 0.75 * vk);
-                        let hem = (-((d + 0.6) * (d + 0.6)) * 1.2).exp() * smooth(0.3, 0.8, a) * 0.8 * (0.45 + 0.55 * lean.min(1.0));
+                        let hem = fast_exp_neg((d + 0.6) * (d + 0.6) * 1.2)
+                            * smooth(0.3, 0.8, a)
+                            * 0.8
+                            * (0.45 + 0.55 * lean.min(1.0));
                         cr += hem * 0.95;
                         cg *= 1.0 - 0.55 * (hem * 1.6).min(1.0);
                         cb += hem * 0.4;
@@ -451,30 +603,39 @@ impl AuroraFjord {
                     let db = self.base_b[x] - y;
                     if db > -3.0 && db < 30.0 {
                         let prof = if db < 0.0 {
-                            (-db * db).exp()
+                            fast_exp_neg(db * db)
                         } else {
-                            (1.0 - (-(db + 0.4)).exp()) * (-db / 9.0).exp()
+                            (1.0 - fast_exp_neg(db + 0.4)) * fast_exp_neg(db * (1.0 / 9.0))
                         };
-                        let b = prof * ray_sample(&self.rays_b, lx + db * 0.18) * self.env_b[x] * 0.85 * smooth(0.0, 8.0, y);
-                        let up = clamp01(db / 12.0);
+                        let b = prof
+                            * ray_sample(&self.rays_b, lx + db * 0.18)
+                            * self.env_b[x]
+                            * 0.85
+                            * ys8;
+                        let up = clamp01(db * (1.0 / 12.0));
                         cr += b * (0.1 + 0.4 * up);
                         cg += b * (0.75 - 0.5 * up);
                         cb += b * (0.7 + 0.2 * up);
                         a += b;
                     }
                     let below = y - self.base_a[x];
-                    let gl = self.env_a[x] * if below > 0.0 { (-below / 6.0).exp() * 0.1 } else { (below / 8.0).exp() * 0.18 };
+                    let gl = self.env_a[x]
+                        * if below > 0.0 {
+                            fast_exp_neg(below * (1.0 / 6.0)) * 0.1
+                        } else {
+                            fast_exp_neg(-below * (1.0 / 8.0)) * 0.18
+                        };
                     cr += gl * 0.12;
                     cg += gl * 0.62;
                     cb += gl * 0.52;
-                    let ag = (-(62.0 - y) / 10.0).exp() * (0.1 + 0.16 * self.light_x[x]);
+                    let ag = y_ag * (0.1 + 0.16 * self.light_x[x]);
                     cg += ag * 0.7;
                     cb += ag * 0.75;
                     cr += ag * 0.2;
-                    let st = self.star[k];
-                    if st > 0.0 {
-                        let tw = 0.7 + 0.3 * (t * (1.3 + 3.0 * hash(x as i32, r as i32)) + 6.28 * hash(r as i32, x as i32)).sin();
-                        let s = st * tw * clamp01(1.0 - a * 1.6) * smooth(60.0, 30.0, y);
+                    let amp = self.star_amp[k];
+                    if amp > 0.0 {
+                        let tw = 0.7 + 0.3 * fast_sin(t * self.star_freq[k] + self.star_phase[k]);
+                        let s = amp * tw * clamp01(1.0 - a * 1.6);
                         cr = cr.max(s * 0.9);
                         cg = cg.max(s * 0.94);
                         cb = cb.max(s);
@@ -495,7 +656,7 @@ impl AuroraFjord {
                         cb += q * 0.7;
                     }
                     if m == PANE {
-                        let f = flick + 0.04 * (t * 5.3 + lx).sin();
+                        let f = flick + 0.04 * fast_sin(t * 5.3 + lx);
                         cr = f;
                         cg = 0.76 * f;
                         cb = 0.38 * f;
@@ -514,89 +675,97 @@ impl AuroraFjord {
                 self.r_buf[k] = cr;
                 self.g_buf[k] = cg;
                 self.b_buf[k] = cb;
+                let floor = if m == AIR { 0.1 } else if m == NEAR { 0.05 } else if m == TREE { 0.04 } else { 0.06 };
+                let peak = cr.max(cg).max(cb).max(1e-4);
+                let level = clamp01(floor + (1.0 - floor) * fast_pow085(peak) * 0.95);
+                self.lut.write_halftone(cells, k, r, x, cr, cg, cb, level, peak);
             }
         }
 
-        for r in 0..H {
+        let t005 = t * 0.05;
+        let t035 = t * 0.35;
+        let t16 = t * 1.6;
+        let t02 = t * 0.2;
+        let t15 = t * 1.5;
+
+        for r in WL..H {
             let y = (r as f32 + 0.5) * INV_S;
             let dw = y - 62.0;
-            let deep = if r >= WL { mix(1.0, 0.45, dw / 38.0) } else { 1.0 };
-            let ry = (WL as isize - 1 - (r as isize - WL as isize) - (0.4 * SCALE * (y * 0.9 + t * 0.6).sin()).round() as isize).max(0) as usize;
+            let deep = self.w_deep[r];
+            let fade = self.w_fade[r];
+            let ry = (WL as isize - 1 - (r as isize - WL as isize) - (0.4 * SCALE * fast_sin(y * 0.9 + t * 0.6)).round() as isize).max(0) as usize;
             let r0 = ry.min(WL - 1) * W;
             let r1 = ry.saturating_sub(1).min(WL - 1) * W;
             let r2 = ry.saturating_sub(2).min(WL - 1) * W;
+            let y055 = y * 0.55 - t035;
+            let y13 = y * 1.3 + t16;
+            let y14 = y * 1.4 - t15;
+            let wob_amp = 0.5 + dw * 0.12;
+            let has_gap = self.gap[r] != 0;
+            let is_wl = r == WL;
+            let in_lamp_y = dw < 14.0;
             for x in 0..W {
                 let k = r * W + x;
-                let (mut cr, mut cg, mut cb, floor, fade);
-                if r < WL {
-                    cr = self.r_buf[k];
-                    cg = self.g_buf[k];
-                    cb = self.b_buf[k];
-                    let m = self.mat[k];
-                    floor = if m == AIR { 0.1 } else if m == NEAR { 0.05 } else if m == TREE { 0.04 } else { 0.06 };
-                    fade = 1.0;
-                } else {
-                    let lx = (x as f32 + 0.5) * INV_S;
-                    let wave = noise(lx * 0.04 + t * 0.05, y * 0.55 - t * 0.35);
-                    let sx = (lx + (0.5 + dw * 0.12) * (y * 1.3 + t * 1.6 + wave * 4.0).sin()) * SCALE - 0.5;
-                    let ix_raw = sx.floor();
-                    let fx = sx - ix_raw;
-                    let ix = (ix_raw as isize).clamp(0, (W - 2) as isize) as usize;
-                    let a0 = r0 + ix;
-                    let a1 = r1 + ix;
-                    let a2 = r2 + ix;
-                    let sky = self.mat[a0] == AIR;
-                    let mut kr = (if sky { 0.55 } else { 0.64 }) * (0.82 + 0.3 * wave) * deep;
-                    if sky && self.gap[r] != 0 && wave < 0.45 {
-                        kr *= 0.12;
-                    }
-                    let ms = self.mat[a0];
-                    if ms == PANE {
-                        kr *= 0.4;
-                    } else if ms == WALL || ms == ROOF || ms == DOOR {
-                        kr *= 0.7;
-                    }
-                    let gx = 1.0 - fx;
-                    cr = ((self.r_buf[a0] * gx + self.r_buf[a0 + 1] * fx) * 0.5
-                        + (self.r_buf[a1] * gx + self.r_buf[a1 + 1] * fx) * 0.3
-                        + (self.r_buf[a2] * gx + self.r_buf[a2 + 1] * fx) * 0.2)
+                let lx = (x as f32 + 0.5) * INV_S;
+                let wave = noise2(lx * 0.04 + t005, y055);
+                let sx = (lx + wob_amp * fast_sin(y13 + wave * 4.0)) * SCALE - 0.5;
+                let ix_raw = sx.floor();
+                let fx = sx - ix_raw;
+                let ix = (ix_raw as isize).clamp(0, (W - 2) as isize) as usize;
+                let a0 = r0 + ix;
+                let a1 = r1 + ix;
+                let a2 = r2 + ix;
+                let ms = self.mat[a0];
+                let sky = ms == AIR;
+                let mut kr = (if sky { 0.55 } else { 0.64 }) * (0.82 + 0.3 * wave) * deep;
+                if sky && has_gap && wave < 0.45 {
+                    kr *= 0.12;
+                }
+                if ms == PANE {
+                    kr *= 0.4;
+                } else if ms == WALL || ms == ROOF || ms == DOOR {
+                    kr *= 0.7;
+                }
+                let gx = 1.0 - fx;
+                unsafe {
+                    let mut cr = ((*self.r_buf.get_unchecked(a0) * gx + *self.r_buf.get_unchecked(a0 + 1) * fx) * 0.5
+                        + (*self.r_buf.get_unchecked(a1) * gx + *self.r_buf.get_unchecked(a1 + 1) * fx) * 0.3
+                        + (*self.r_buf.get_unchecked(a2) * gx + *self.r_buf.get_unchecked(a2 + 1) * fx) * 0.2)
                         * kr;
-                    cg = ((self.g_buf[a0] * gx + self.g_buf[a0 + 1] * fx) * 0.5
-                        + (self.g_buf[a1] * gx + self.g_buf[a1 + 1] * fx) * 0.3
-                        + (self.g_buf[a2] * gx + self.g_buf[a2 + 1] * fx) * 0.2)
+                    let mut cg = ((*self.g_buf.get_unchecked(a0) * gx + *self.g_buf.get_unchecked(a0 + 1) * fx) * 0.5
+                        + (*self.g_buf.get_unchecked(a1) * gx + *self.g_buf.get_unchecked(a1 + 1) * fx) * 0.3
+                        + (*self.g_buf.get_unchecked(a2) * gx + *self.g_buf.get_unchecked(a2 + 1) * fx) * 0.2)
                         * kr;
-                    cb = ((self.b_buf[a0] * gx + self.b_buf[a0 + 1] * fx) * 0.5
-                        + (self.b_buf[a1] * gx + self.b_buf[a1 + 1] * fx) * 0.3
-                        + (self.b_buf[a2] * gx + self.b_buf[a2 + 1] * fx) * 0.2)
+                    let mut cb = ((*self.b_buf.get_unchecked(a0) * gx + *self.b_buf.get_unchecked(a0 + 1) * fx) * 0.5
+                        + (*self.b_buf.get_unchecked(a1) * gx + *self.b_buf.get_unchecked(a1 + 1) * fx) * 0.3
+                        + (*self.b_buf.get_unchecked(a2) * gx + *self.b_buf.get_unchecked(a2 + 1) * fx) * 0.2)
                         * kr;
                     if ms != WALL && ms != DOOR {
                         cr += 0.02;
                         cg += 0.035;
                         cb += 0.065;
                     }
-                    if r == WL {
-                        let e = 0.3 * (0.3 + 0.7 * smooth(0.25, 0.75, noise(lx * 0.3, t * 0.4)));
+                    if is_wl {
+                        let e = 0.3 * (0.3 + 0.7 * smooth(0.25, 0.75, noise2(lx * 0.3, t * 0.4)));
                         cr += e * 0.6;
                         cg += e * 0.85;
                         cb += e;
                     }
-                    if dw < 14.0 && lx > 138.0 && lx < 166.0 {
-                        let rip = noise(lx * 0.5 - t * 0.2, y * 1.4 - t * 1.5);
-                        for &(llx, s) in &LAMPS {
-                            let lw = 1.0 + dw * 0.1;
-                            let q = (lx - llx) / lw;
-                            let g = (-q * q).exp() * (-dw / 8.0).exp() * smooth(0.3, 0.65, rip) * s * 1.6 * flick;
+                    if in_lamp_y && lx > 138.0 && lx < 166.0 {
+                        let gl_b = *self.lamp_w_glint.get_unchecked((r - WL) * W + x);
+                        if gl_b > 0.0 {
+                            let rip = noise2(lx * 0.5 - t02, y14);
+                            let g = gl_b * smooth(0.3, 0.65, rip) * flick;
                             cr += g;
                             cg += g * 0.68;
                             cb += g * 0.28;
                         }
                     }
-                    floor = if sky { 0.07 * deep } else { 0.03 };
-                    fade = smooth(103.0, 88.0, y);
+                    let floor = if sky { 0.07 * deep } else { 0.03 };
+                    let peak = cr.max(cg).max(cb).max(1e-4);
+                    let level = clamp01(floor + (1.0 - floor) * fast_pow085(peak) * 0.95) * fade;
+                    self.lut.write_halftone(cells, k, r, x, cr, cg, cb, level, peak);
                 }
-                let peak = cr.max(cg).max(cb).max(1e-4);
-                let level = clamp01(floor + (1.0 - floor) * peak.powf(0.85) * 0.95) * fade;
-                self.lut.write_halftone(cells, k, r, x, cr, cg, cb, level, peak);
             }
         }
     }

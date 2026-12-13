@@ -1,6 +1,6 @@
 use crate::common::{
-    clamp01, fbm, fbm_wrap, hash, mix, noise, smooth, PaletteLut, BAYER, COVER, H, INV_S, N, PI,
-    SCALE, W,
+    clamp01, fast_exp, fast_sin, fast_sin_cos, fbm, fbm_wrap, hash, mix, noise, smooth,
+    PaletteLut, PowLut, BAYER, H, INV_COVER, INV_S, N, PI, SCALE, W,
 };
 
 const LOG_W: f32 = 200.0;
@@ -150,6 +150,7 @@ fn boat_at(lx: f32, ly: f32) -> f32 {
 
 pub struct VaranasiGhats {
     lut: PaletteLut,
+    pow_lut: PowLut,
     rt: Vec<f32>,
     mat: Vec<u8>,
     sr: Vec<f32>,
@@ -172,6 +173,9 @@ pub struct VaranasiGhats {
     dyn2: Vec<f32>,
     dref: Vec<f32>,
     arm: Vec<u8>,
+    static_cells: Vec<u8>,
+    water_reach: Vec<f32>,
+    water_road: Vec<f32>,
 }
 
 impl VaranasiGhats {
@@ -637,8 +641,52 @@ impl VaranasiGhats {
             })
             .collect();
 
+        let lut = PaletteLut::new(&PALETTE);
+        let pow_lut = PowLut::new(0.72, 0.95);
+        let mut static_cells = vec![0u8; N * 4];
+        let mut water_reach = vec![0.0f32; N];
+        let mut water_road = vec![0.0f32; N];
+        for r in 0..H {
+            let y = (r as f32 + 0.5) * INV_S;
+            for x in 0..W {
+                let px = (x as f32 + 0.5) * INV_S;
+                let k = r * W + x;
+                let m = mat[k];
+                if m == WATER {
+                    let rdx = (px - GLOW_X) / 15.0;
+                    water_reach[k] = (-rdx * rdx).exp() * smooth(HZ_F + 2.5, HZ_F + 5.5, y);
+                    let gw = 1.3 + (y - HZ_F) * 0.15;
+                    let gx = (px - GLOW_X) / gw;
+                    if gx > -3.0 && gx < 3.0 {
+                        water_road[k] = (-gx * gx).exp() * (-(y - HZ_F) / 24.0).exp();
+                    }
+                } else if m != SKY {
+                    let cr = sr[k];
+                    let cg = sg[k];
+                    let cb = sb[k];
+                    let fl = flo[k];
+                    let peak = cr.max(cg).max(cb).max(1e-4);
+                    let level = clamp01(fl + (1.0 - fl) * pow_lut.get(peak));
+                    let step = (level * 3.0 + BAYER[(r & 3) * 4 + (x & 3)]).round().clamp(0.0, 3.0) as usize;
+                    let off = k * 4;
+                    if step == 0 {
+                        static_cells[off] = 255;
+                    } else {
+                        let want = ((level + 0.06) * INV_COVER[step]).min(1.0);
+                        let s = LIFT[step].min((0.3 + 0.7 * want) / peak);
+                        let rgb = lut.nearest_rgb(cr * s, cg * s, cb * s);
+                        static_cells[off] = (step - 1) as u8;
+                        static_cells[off + 1] = rgb[0];
+                        static_cells[off + 2] = rgb[1];
+                        static_cells[off + 3] = rgb[2];
+                    }
+                }
+            }
+        }
+
         Self {
-            lut: PaletteLut::new(&PALETTE),
+            lut,
+            pow_lut,
             rt,
             mat,
             sr,
@@ -661,6 +709,9 @@ impl VaranasiGhats {
             dyn2: vec![0.0f32; N],
             dref: vec![0.0f32; N],
             arm: vec![0u8; N],
+            static_cells,
+            water_reach,
+            water_road,
         }
     }
 
@@ -671,6 +722,8 @@ impl VaranasiGhats {
         let r1 = (((fy + rad) * SCALE).ceil() as usize).min(H);
         let x0 = ((fx - rad) * SCALE).floor().max(0.0) as usize;
         let x1 = (((fx + rad) * SCALE).ceil() as usize).min(W);
+        let inv_core = 1.0 / core;
+        let inv_halo = 1.0 / halo;
         for r in r0..r1 {
             let dy = ((r as f32 + 0.5) * INV_S - fy) * 0.85;
             for x in x0..x1 {
@@ -678,9 +731,9 @@ impl VaranasiGhats {
                 let dx = (x as f32 + 0.5) * INV_S - fx;
                 let d = dx.hypot(dy);
                 let am = if self.mat[k] == FIG { amp * 0.15 } else { amp };
-                let dc = d / core;
-                let c = (-dc * dc).exp() * 1.6 * am;
-                let v = (-d / halo).exp() * 0.35 * am;
+                let dc = d * inv_core;
+                let c = fast_exp(-dc * dc) * 1.6 * am;
+                let v = fast_exp(-d * inv_halo) * 0.35 * am;
                 self.dyn0[k] += c + v * FLAME[0];
                 self.dyn1[k] += c * 0.86 + v * FLAME[1];
                 self.dyn2[k] += c * 0.55 + v * FLAME[2];
@@ -695,6 +748,7 @@ impl VaranasiGhats {
         let r1 = (((fy + rad) * SCALE).ceil() as usize).min(H);
         let x0 = ((fx - rad) * SCALE).floor().max(0.0) as usize;
         let x1 = (((fx + rad) * SCALE).ceil() as usize).min(W);
+        let inv_halo = 1.0 / halo;
         for r in r0..r1 {
             let py = (r as f32 + 0.5) * INV_S;
             for x in x0..x1 {
@@ -704,7 +758,7 @@ impl VaranasiGhats {
                     continue;
                 }
                 let d = ((x as f32 + 0.5) * INV_S - fx).hypot(py - fy);
-                let v = (-d / halo).exp() * amp * a;
+                let v = fast_exp(-d * inv_halo) * amp * a;
                 self.dyn0[k] += v * WASH[0];
                 self.dyn1[k] += v * WASH[1];
                 self.dyn2[k] += v * WASH[2];
@@ -717,17 +771,19 @@ impl VaranasiGhats {
         let r0 = (wl * SCALE).floor().max(0.0) as usize;
         let x0 = ((fx - 3.0 * width - 1.0) * SCALE).floor().max(0.0) as usize;
         let x1 = (((fx + 3.0 * width + 1.0) * SCALE).ceil() as usize).min(W);
+        let inv_len = 1.0 / len;
+        let inv_w = 1.0 / width;
         for r in r0..H {
             let dy = (r as f32 + 0.5) * INV_S - wl;
-            let a = (-dy.max(0.0) / len).exp() * amp * smooth(-0.5, 1.0, dy);
+            let a = fast_exp(-dy.max(0.0) * inv_len) * amp * smooth(-0.5, 1.0, dy);
             if a < 0.01 && dy > 0.0 {
                 break;
             }
             for x in x0..x1 {
                 let k = r * W + x;
                 if self.mat[k] == WATER {
-                    let xw = ((x as f32 + 0.5) * INV_S - fx) / width;
-                    self.dref[k] += a * (-xw * xw).exp();
+                    let xw = ((x as f32 + 0.5) * INV_S - fx) * inv_w;
+                    self.dref[k] += a * fast_exp(-xw * xw);
                 }
             }
         }
@@ -745,8 +801,9 @@ impl VaranasiGhats {
             let u = 1.3 * s;
             let base = wl_f(ax) - 2.6 * s;
             let ph = t * 1.1 + i as f32 * 1.3;
-            let fx = ax + 0.9 * u + ph.cos() * 1.1 * u;
-            let fy = base - 7.2 * u + ph.sin() * 0.6 * u;
+            let (s_ph, c_ph) = fast_sin_cos(ph);
+            let fx = ax + 0.9 * u + c_ph * 1.1 * u;
+            let fy = base - 7.2 * u + s_ph * 0.6 * u;
             let sx0 = ax + 0.62 * u;
             let sy0 = base - 3.8 * u;
             let ex = fx - sx0;
@@ -766,14 +823,14 @@ impl VaranasiGhats {
                     }
                 }
             }
-            let fl = 0.85 + 0.15 * (t * 13.0 + i as f32 * 5.0).sin() * (t * 7.3 + i as f32).sin();
+            let fl = 0.85 + 0.15 * fast_sin(t * 13.0 + i as f32 * 5.0) * fast_sin(t * 7.3 + i as f32);
             self.add_glow(fx, fy, 0.6 * u, 1.7 * u, fl);
             self.add_wash(fx, fy + 2.0 * u, 7.5 * s, 0.34 * fl);
             self.add_streak(fx, wl_f(fx), 0.8 * s * sw, 15.0 * s * sl, 0.75 * fl);
         }
 
         for &(k, ph) in &self.step_lamps {
-            let v = 0.7 + 0.3 * (t * 5.0 + ph).sin();
+            let v = 0.7 + 0.3 * fast_sin(t * 5.0 + ph);
             self.dyn0[k] += v * FLAME[0];
             self.dyn1[k] += v * FLAME[1] * 0.95;
             self.dyn2[k] += v * FLAME[2];
@@ -786,7 +843,7 @@ impl VaranasiGhats {
             if x < -3.0 || x > LOG_W + 3.0 || y < wl_f(x) + 0.8 {
                 continue;
             }
-            let fl = 0.8 + 0.2 * (t * 9.0 + ph).sin();
+            let fl = 0.8 + 0.2 * fast_sin(t * 9.0 + ph);
             let s = (0.35 + 0.9 * near) * sz;
             self.add_glow(x, y - 0.3, 0.45 + 0.3 * s, 0.6 + 1.2 * s, fl * 0.8);
             self.add_streak(x, y + 0.2, 0.3 + 0.35 * s, 2.0 + 5.0 * s, 0.6 * fl);
@@ -794,14 +851,34 @@ impl VaranasiGhats {
 
         let drift = t * 0.9 + 720.0;
         let bx = (159.0 - t * 0.1 + 24.0).rem_euclid(250.0) - 24.0;
-        let by = 71.0 + (t * 0.9).sin() * 0.15;
+        let by = 71.0 + fast_sin(t * 0.9) * 0.15;
 
         for r in 0..H {
             let y = (r as f32 + 0.5) * INV_S;
+            let in_boat_y = y > by - 11.0 && y < by + 11.0;
+            let lo_sky = smooth(12.0, 30.0, y);
+            let water_v = (y - HZ_F) / (LOG_H - HZ_F);
+            let water_wob_amp = 1.2 + 4.0 * water_v;
+            let water_fade = smooth(LOG_H + 4.0, LOG_H - 16.0, y);
+            let r_lt_ch = r < CH;
+            let row_cw = r * CW;
+            let row_w = r * W;
+
             for x in 0..W {
-                let px = (x as f32 + 0.5) * INV_S;
-                let k = r * W + x;
+                let k = row_w + x;
                 let m = self.mat[k];
+                let d0 = self.dyn0[k];
+                let d1 = self.dyn1[k];
+                let d2 = self.dyn2[k];
+                let arm_k = self.arm[k];
+
+                if m != SKY && m != WATER && d0 == 0.0 && d1 == 0.0 && d2 == 0.0 && arm_k == 0 && !in_boat_y {
+                    let off = k * 4;
+                    cells[off..off + 4].copy_from_slice(&self.static_cells[off..off + 4]);
+                    continue;
+                }
+
+                let px = (x as f32 + 0.5) * INV_S;
                 let mut cr = self.sr[k];
                 let mut cg = self.sg[k];
                 let mut cb = self.sb[k];
@@ -810,18 +887,17 @@ impl VaranasiGhats {
                 let mut star = false;
 
                 if m == SKY {
-                    if r < CH {
+                    if r_lt_ch {
                         let sx = px + drift;
                         let ix_f = sx.floor();
                         let fx = sx - ix_f;
                         let ix = (ix_f as i32).rem_euclid(CW as i32) as usize;
-                        let i0 = r * CW + ix;
-                        let i1 = r * CW + ((ix + 1) % CW);
+                        let i0 = row_cw + ix;
+                        let i1 = row_cw + if ix + 1 < CW { ix + 1 } else { 0 };
                         let c = self.cover[i0] + (self.cover[i1] - self.cover[i0]) * fx;
                         if c > 0.01 {
                             let l = self.clit[i0] + (self.clit[i1] - self.clit[i0]) * fx;
-                            let lo = smooth(12.0, 30.0, y);
-                            let lit = mix(0.3 + 0.7 * l, 0.9 * l * l, lo);
+                            let lit = mix(0.3 + 0.7 * l, 0.9 * l * l, lo_sky);
                             let i = ramp_idx(0.56 + 0.38 * self.warm[k] + 0.08 * l);
                             let kr = mix(0.075, self.rt[i], lit);
                             let kg = mix(0.05, self.rt[i + 1], lit);
@@ -831,7 +907,7 @@ impl VaranasiGhats {
                             cb = mix(cb, kb, c);
                             floor = mix(floor, 0.06, c * (1.0 - lit));
                         } else if y < 24.0 && hash(x as i32, r as i32 * 3 + 11) > 0.993 {
-                            let tw = 0.4 + 0.25 * (t * (1.3 + hash(x as i32, r as i32) * 2.0) + hash(r as i32, x as i32) * 6.28).sin();
+                            let tw = 0.4 + 0.25 * fast_sin(t * (1.3 + hash(x as i32, r as i32) * 2.0) + hash(r as i32, x as i32) * 6.28);
                             cr = cr.max(tw * 0.9);
                             cg = cg.max(tw * 0.88);
                             cb = cb.max(tw);
@@ -839,21 +915,19 @@ impl VaranasiGhats {
                         }
                     }
                 } else if m == WATER {
-                    let v = (y - HZ_F) / (LOG_H - HZ_F);
                     let w = 0.6 * noise(px * 0.05 + t * 0.08, y * 0.45 - t * 0.45)
                         + 0.4 * noise(px * 0.16 - t * 0.15, y * 0.95 - t * 0.9);
                     let swell = 0.55 + 0.9 * w;
                     cr = 0.035 * swell;
                     cg = 0.045 * swell;
                     cb = 0.12 * swell;
-                    let wob = (noise(px * 0.04 + 7.0, y * 0.3 - t * 0.6) - 0.5) * (1.2 + 4.0 * v);
+                    let wob = (noise(px * 0.04 + 7.0, y * 0.3 - t * 0.6) - 0.5) * water_wob_amp;
                     let sx = ((px + wob) * SCALE).clamp(0.0, W as f32 - 1.001);
                     let sx_i = sx as usize;
-                    let i0 = r * W + sx_i;
+                    let i0 = row_w + sx_i;
                     let fx = sx - sx_i as f32;
                     let dash = smooth(0.25, 0.75, noise(px * 0.12 + 3.0, y * 0.8 - t * 1.1));
-                    let rdx = (px - GLOW_X) / 15.0;
-                    let reach = (-rdx * rdx).exp() * smooth(HZ_F + 2.5, HZ_F + 5.5, y);
+                    let reach = self.water_reach[k];
                     let da = mix(0.15 + 1.1 * dash, 0.7 + 0.5 * dash, reach);
                     cr += (self.refl0[i0] + (self.refl0[i0 + 1] - self.refl0[i0]) * fx) * da;
                     cg += (self.refl1[i0] + (self.refl1[i0 + 1] - self.refl1[i0]) * fx) * da;
@@ -872,10 +946,8 @@ impl VaranasiGhats {
                     cr += fl * FLAME[0];
                     cg += fl * FLAME[1];
                     cb += fl * FLAME[2];
-                    let gw = 1.3 + (y - HZ_F) * 0.15;
-                    let gx = (px - GLOW_X) / gw;
-                    if gx > -3.0 && gx < 3.0 {
-                        let road = (-gx * gx).exp() * (-(y - HZ_F) / 24.0).exp();
+                    let road = self.water_road[k];
+                    if road > 0.0 {
                         let rip = noise(px * 0.45 + y * 0.1 - t * 0.3, y * 1.3 - t * 1.6);
                         let glint = smooth(0.42, 0.78, 0.45 * w + 0.55 * rip) * road;
                         cr += glint + 0.12 * road;
@@ -883,72 +955,80 @@ impl VaranasiGhats {
                         cb += 0.42 * glint + 0.04 * road;
                     }
                     floor = 0.12;
-                    fade = smooth(LOG_H + 4.0, LOG_H - 16.0, y);
+                    fade = water_fade;
                 }
 
-                let lx = px - bx;
-                if lx > -14.0 && lx < 15.0 && y > by - 11.0 && y < by + 11.0 {
-                    let bs = 0.85f32;
-                    let mut cov = 0.0f32;
-                    let mut rc = 0.0f32;
-                    for sy2 in 0..2 {
-                        for sx2 in 0..2 {
-                            let bpx = (lx + (-0.25 + sx2 as f32 * 0.5) * INV_S) / bs;
-                            let bpy = (by - (y + (-0.25 + sy2 as f32 * 0.5) * INV_S)) / bs;
-                            cov += boat_at(bpx, bpy);
-                            if m == WATER {
-                                rc += boat_at(bpx, -bpy * 0.9);
+                if in_boat_y {
+                    let lx = px - bx;
+                    if lx > -14.0 && lx < 15.0 {
+                        let bs = 0.85f32;
+                        let mut cov = 0.0f32;
+                        let mut rc = 0.0f32;
+                        for sy2 in 0..2 {
+                            for sx2 in 0..2 {
+                                let bpx = (lx + (-0.25 + sx2 as f32 * 0.5) * INV_S) / bs;
+                                let bpy = (by - (y + (-0.25 + sy2 as f32 * 0.5) * INV_S)) / bs;
+                                cov += boat_at(bpx, bpy);
+                                if m == WATER {
+                                    rc += boat_at(bpx, -bpy * 0.9);
+                                }
                             }
                         }
-                    }
-                    cov /= 4.0;
-                    rc /= 4.0;
-                    if cov > 0.0 {
-                        cr = mix(cr, 0.035, cov);
-                        cg = mix(cg, 0.022, cov);
-                        cb = mix(cb, 0.035, cov);
-                        floor = mix(floor, 0.02, cov);
-                        star = false;
-                    } else if rc > 0.0 {
-                        cr *= 1.0 - 0.8 * rc;
-                        cg *= 1.0 - 0.8 * rc;
-                        cb *= 1.0 - 0.75 * rc;
+                        cov *= 0.25;
+                        rc *= 0.25;
+                        if cov > 0.0 {
+                            cr = mix(cr, 0.035, cov);
+                            cg = mix(cg, 0.022, cov);
+                            cb = mix(cb, 0.035, cov);
+                            floor = mix(floor, 0.02, cov);
+                            star = false;
+                        } else if rc > 0.0 {
+                            cr *= 1.0 - 0.8 * rc;
+                            cg *= 1.0 - 0.8 * rc;
+                            cb *= 1.0 - 0.75 * rc;
+                        }
                     }
                 }
 
-                if self.arm[k] != 0 {
-                    cr = 0.035 + self.dyn0[k] * 0.12;
-                    cg = 0.022 + self.dyn1[k] * 0.12;
-                    cb = 0.035 + self.dyn2[k] * 0.12;
+                if arm_k != 0 {
+                    cr = 0.035 + d0 * 0.12;
+                    cg = 0.022 + d1 * 0.12;
+                    cb = 0.035 + d2 * 0.12;
                     floor = 0.02;
                 } else {
-                    cr += self.dyn0[k];
-                    cg += self.dyn1[k];
-                    cb += self.dyn2[k];
+                    cr += d0;
+                    cg += d1;
+                    cb += d2;
                 }
 
                 let peak = cr.max(cg).max(cb).max(1e-4);
-                let level = clamp01(floor + (1.0 - floor) * peak.powf(0.72) * 0.95) * fade;
+                let level = clamp01(floor + (1.0 - floor) * self.pow_lut.get(peak)) * fade;
                 let step = (level * 3.0 + BAYER[(r & 3) * 4 + (x & 3)]).round().clamp(0.0, 3.0) as usize;
                 let off = k * 4;
                 if step == 0 {
-                    cells[off] = 255;
-                    cells[off + 1] = 0;
-                    cells[off + 2] = 0;
-                    cells[off + 3] = 0;
+                    unsafe {
+                        *cells.get_unchecked_mut(off) = 255;
+                        *cells.get_unchecked_mut(off + 1) = 0;
+                        *cells.get_unchecked_mut(off + 2) = 0;
+                        *cells.get_unchecked_mut(off + 3) = 0;
+                    }
                 } else if star {
-                    cells[off] = (step - 1) as u8;
-                    cells[off + 1] = STAR_RGB[0];
-                    cells[off + 2] = STAR_RGB[1];
-                    cells[off + 3] = STAR_RGB[2];
+                    unsafe {
+                        *cells.get_unchecked_mut(off) = (step - 1) as u8;
+                        *cells.get_unchecked_mut(off + 1) = STAR_RGB[0];
+                        *cells.get_unchecked_mut(off + 2) = STAR_RGB[1];
+                        *cells.get_unchecked_mut(off + 3) = STAR_RGB[2];
+                    }
                 } else {
-                    let want = ((level + 0.06) / COVER[step]).min(1.0);
+                    let want = ((level + 0.06) * INV_COVER[step]).min(1.0);
                     let s = LIFT[step].min((0.3 + 0.7 * want) / peak);
-                    let rgb = self.lut.nearest_rgb(clamp01(cr * s), clamp01(cg * s), clamp01(cb * s));
-                    cells[off] = (step - 1) as u8;
-                    cells[off + 1] = rgb[0];
-                    cells[off + 2] = rgb[1];
-                    cells[off + 3] = rgb[2];
+                    let rgb = self.lut.nearest_rgb(cr * s, cg * s, cb * s);
+                    unsafe {
+                        *cells.get_unchecked_mut(off) = (step - 1) as u8;
+                        *cells.get_unchecked_mut(off + 1) = rgb[0];
+                        *cells.get_unchecked_mut(off + 2) = rgb[1];
+                        *cells.get_unchecked_mut(off + 3) = rgb[2];
+                    }
                 }
             }
         }
