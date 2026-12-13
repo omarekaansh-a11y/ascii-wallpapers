@@ -1,23 +1,34 @@
 {
-  "name": "ascii-knight",
+  "name": "ascii-wallpapers",
   "version": "1.0.0",
-  "description": "An atmospheric ASCII art knight with physics-simulated cloak, particle embers, interactive canvas, and a momentum odometer clock.",
+  "description": "30 real-time procedural ASCII and dot-matrix live wallpapers powered by Rust/WebAssembly (SIMD128) and WebGL2, with a Doto odometer clock and live weather.",
   "main": "index.html",
+  "homepage": "https://asciiart-wallpaper.vercel.app",
   "scripts": {
     "start": "npx serve ."
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/omarekaansh-a11y/ascii-knight.git"
+    "url": "git+https://github.com/omarekaansh-a11y/ascii-wallpapers.git"
   },
   "keywords": [
     "ascii",
     "ascii-art",
-    "canvas",
-    "physics",
-    "clock",
+    "live-wallpaper",
     "wallpaper",
-    "html5"
+    "lively-wallpaper",
+    "wallpaper-engine",
+    "rust",
+    "webassembly",
+    "wasm",
+    "simd",
+    "webgl",
+    "webgl2",
+    "procedural-art",
+    "generative-art",
+    "dot-matrix",
+    "clock",
+    "weather"
   ],
   "author": "ekaansh",
   "license": "MIT"
